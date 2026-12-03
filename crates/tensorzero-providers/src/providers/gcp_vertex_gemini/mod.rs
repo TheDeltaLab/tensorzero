@@ -1775,7 +1775,28 @@ impl<'a> GCPVertexGeminiContent<'a> {
 pub struct GCPVertexGeminiFunctionDeclaration<'a> {
     name: &'a str,
     description: Option<&'a str>,
-    parameters: Option<Value>, // Should be a JSONSchema as a Value
+    #[serde(flatten)]
+    parameters: VertexToolParameters,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum VertexToolParameters {
+    Parameters(Value),
+    ParametersJsonSchema(Value),
+}
+
+fn has_non_string_enum(schema: &Value) -> bool {
+    match schema {
+        Value::Object(obj) => {
+            obj.get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().any(|value| !value.is_string()))
+                || obj.values().any(has_non_string_enum)
+        }
+        Value::Array(items) => items.iter().any(has_non_string_enum),
+        _ => false,
+    }
 }
 
 // TODO (if needed): implement [Retrieval](https://cloud.google.com/vertex-ai/docs/reference/rest/v1/Tool#Retrieval)
@@ -1789,10 +1810,18 @@ pub enum GCPVertexGeminiTool<'a> {
 
 impl<'a> From<&'a FunctionToolDef> for GCPVertexGeminiFunctionDeclaration<'a> {
     fn from(tool: &'a FunctionToolDef) -> Self {
+        let schema = process_jsonschema_for_gcp_vertex_gemini(&tool.parameters);
+        // Vertex's protobuf Schema.enum is repeated string. Its JSON Schema field
+        // preserves the original types of enum values.
+        let parameters = if has_non_string_enum(&schema) {
+            VertexToolParameters::ParametersJsonSchema(schema)
+        } else {
+            VertexToolParameters::Parameters(schema)
+        };
         GCPVertexGeminiFunctionDeclaration {
             name: &tool.name,
             description: Some(&tool.description),
-            parameters: Some(process_jsonschema_for_gcp_vertex_gemini(&tool.parameters)),
+            parameters,
         }
     }
 }
@@ -1859,7 +1888,7 @@ impl<'a> From<&'a FunctionTool> for GCPVertexGeminiSFTTool<'a> {
         let function_declaration = GCPVertexGeminiFunctionDeclaration {
             name: &tool.name,
             description: Some(&tool.description),
-            parameters: Some(parameters),
+            parameters: VertexToolParameters::Parameters(parameters),
         };
 
         GCPVertexGeminiSFTTool {
@@ -3407,15 +3436,35 @@ mod tests {
                 GCPVertexGeminiFunctionDeclaration {
                     name: "get_temperature",
                     description: Some("Get the current temperature in a given location"),
-                    parameters: Some(tools_vec[0].parameters.clone()),
+                    parameters: VertexToolParameters::Parameters(tools_vec[0].parameters.clone()),
                 },
                 GCPVertexGeminiFunctionDeclaration {
                     name: "query_articles",
                     description: Some("Query articles from Wikipedia"),
-                    parameters: Some(tools_vec[1].parameters.clone()),
+                    parameters: VertexToolParameters::Parameters(tools_vec[1].parameters.clone()),
                 }
             ])
         );
+    }
+
+    #[gtest]
+    fn integer_enum_uses_json_schema_in_vertex_tool_declaration() {
+        let tool = FunctionToolDef {
+            name: "item_update".to_string(),
+            description: "Update a reminder".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"reminderMinutes": {"type": "integer", "enum": [0, 30, 60, 1440]}}
+            }),
+            strict: false,
+        };
+        let declaration = serde_json::to_value(GCPVertexGeminiFunctionDeclaration::from(&tool))
+            .expect("Vertex tool declaration serializes");
+        expect_that!(
+            declaration.get("parametersJsonSchema"),
+            eq(Some(&tool.parameters))
+        );
+        expect_that!(declaration.get("parameters"), none());
     }
 
     #[test]
@@ -4200,12 +4249,12 @@ mod tests {
                 assert_eq!(function_declarations[0].name, WEATHER_TOOL.name());
                 assert_eq!(
                     function_declarations[0].parameters,
-                    Some(WEATHER_TOOL.parameters().clone())
+                    VertexToolParameters::Parameters(WEATHER_TOOL.parameters().clone())
                 );
                 assert_eq!(function_declarations[1].name, QUERY_TOOL.name());
                 assert_eq!(
                     function_declarations[1].parameters,
-                    Some(QUERY_TOOL.parameters().clone())
+                    VertexToolParameters::Parameters(QUERY_TOOL.parameters().clone())
                 );
             }
         }
@@ -4245,12 +4294,12 @@ mod tests {
                 assert_eq!(function_declarations[0].name, WEATHER_TOOL.name());
                 assert_eq!(
                     function_declarations[0].parameters,
-                    Some(WEATHER_TOOL.parameters().clone())
+                    VertexToolParameters::Parameters(WEATHER_TOOL.parameters().clone())
                 );
                 assert_eq!(function_declarations[1].name, QUERY_TOOL.name());
                 assert_eq!(
                     function_declarations[1].parameters,
-                    Some(QUERY_TOOL.parameters().clone())
+                    VertexToolParameters::Parameters(QUERY_TOOL.parameters().clone())
                 );
             }
         }
@@ -4679,7 +4728,10 @@ mod tests {
 
         assert_eq!(function_declaration.name, "test_tool");
         assert_eq!(function_declaration.description, Some("A test tool"));
-        assert_eq!(function_declaration.parameters, Some(expected_parameters));
+        assert_eq!(
+            function_declaration.parameters,
+            VertexToolParameters::Parameters(expected_parameters)
+        );
     }
 
     #[test]
