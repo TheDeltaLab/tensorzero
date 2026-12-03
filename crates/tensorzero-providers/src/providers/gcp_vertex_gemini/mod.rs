@@ -1283,7 +1283,6 @@ impl InferenceProvider for GCPVertexGeminiProvider {
             provider_name,
             &raw_request,
             model_inference_id,
-            request_tools(request).to_vec(),
         )
         .peekable();
         Ok((stream, raw_request))
@@ -1625,7 +1624,6 @@ impl InferenceProvider for GCPVertexGeminiProvider {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn stream_gcp_vertex_gemini(
     mut event_source: TensorZeroEventSource,
     start_time: Instant,
@@ -1634,7 +1632,6 @@ fn stream_gcp_vertex_gemini(
     provider_name: &str,
     raw_request: &str,
     model_inference_id: Uuid,
-    tools: Vec<FunctionToolDef>,
 ) -> ProviderInferenceResponseStreamInner {
     let raw_request = raw_request.to_string();
     let discard_unknown_chunks = model_provider.discard_unknown_chunks;
@@ -1661,14 +1658,13 @@ fn stream_gcp_vertex_gemini(
                                 raw_response: Some(message.data.clone()),
                             })
                         });
-                        let mut data = match data {
+                        let data = match data {
                             Ok(data) => data,
                             Err(e) => {
                                 yield Err(e);
                                 continue;
                             }
                         };
-                        restore_enum_args(&mut data, &tools);
                         yield convert_stream_response_with_metadata_to_chunk(
                             message.data,
                             data,
@@ -1797,20 +1793,6 @@ impl<'a> From<&'a FunctionToolDef> for GCPVertexGeminiFunctionDeclaration<'a> {
             name: &tool.name,
             description: Some(&tool.description),
             parameters: Some(process_jsonschema_for_gcp_vertex_gemini(&tool.parameters)),
-        }
-    }
-}
-
-impl<'a> GCPVertexGeminiFunctionDeclaration<'a> {
-    /// Like `from`, but a non-string `enum` is kept as a string `enum`
-    /// (see `stringify_non_string_enums`) instead of being removed.
-    fn with_string_enums(tool: &'a FunctionToolDef) -> Self {
-        let mut parameters = tool.parameters.clone();
-        stringify_non_string_enums(&mut parameters);
-        GCPVertexGeminiFunctionDeclaration {
-            name: &tool.name,
-            description: Some(&tool.description),
-            parameters: Some(process_jsonschema_for_gcp_vertex_gemini(&parameters)),
         }
     }
 }
@@ -2088,7 +2070,7 @@ impl<'a> GCPVertexGeminiRequest<'a> {
                         text: Cow::Borrowed(system_instruction),
                     }),
                 });
-        let mut contents: Vec<GCPVertexGeminiContent> = try_join_all(
+        let contents: Vec<GCPVertexGeminiContent> = try_join_all(
             request
                 .messages
                 .iter()
@@ -2098,27 +2080,7 @@ impl<'a> GCPVertexGeminiRequest<'a> {
         .into_iter()
         .filter(|m| !m.parts.is_empty())
         .collect();
-        // The label marks a batch request. Batch results are read back without the
-        // request's tools, so the values could not be restored: a batch keeps the
-        // tools' own values and a non-string `enum` is removed instead.
-        let string_enums = !attach_label;
-        if string_enums {
-            let parts = contents
-                .iter_mut()
-                .flat_map(|content| content.parts.iter_mut());
-            for part in parts {
-                if let FlattenUnknown::Normal(GCPVertexGeminiPartData::FunctionCall {
-                    function_call,
-                }) = &mut part.data
-                    && let Some(tool) = request_tools(request)
-                        .iter()
-                        .find(|tool| tool.name == function_call.name)
-                {
-                    convert_enum_args(&tool.parameters, &mut function_call.args, enum_arg_to_text);
-                }
-            }
-        }
-        let (tools, tool_config) = prepare_tools(request, model_name, string_enums)?;
+        let (tools, tool_config) = prepare_tools(request, model_name)?;
         let (response_mime_type, response_schema) = match request.json_mode {
             ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Strict => {
                 match request.output_schema {
@@ -2190,7 +2152,6 @@ pub async fn prepare_gcp_vertex_gemini_messages<'a>(
 fn prepare_tools<'a>(
     request: &'a ModelInferenceRequest<'a>,
     model_name: &'a str,
-    string_enums: bool,
 ) -> Result<
     (
         Option<Vec<GCPVertexGeminiTool<'a>>>,
@@ -2206,13 +2167,7 @@ fn prepare_tools<'a>(
             let tools = Some(vec![GCPVertexGeminiTool::FunctionDeclarations(
                 tool_config
                     .tools_available()?
-                    .map(|tool| {
-                        if string_enums {
-                            GCPVertexGeminiFunctionDeclaration::with_string_enums(tool)
-                        } else {
-                            GCPVertexGeminiFunctionDeclaration::from(tool)
-                        }
-                    })
+                    .map(GCPVertexGeminiFunctionDeclaration::from)
                     .collect(),
             )]);
             let tool_config = Some(GCPVertexGeminiToolConfig::from_tool_config(
@@ -2686,8 +2641,6 @@ pub async fn tensorzero_to_gcp_vertex_gemini_content<'a>(
 /// (`$schema`, `additionalProperties`, bare `ref`) from JSON schemas.
 /// Google accepts only string values in `enum`, so an `enum` holding any other
 /// value is removed too; the field keeps its `type`.
-/// Tool parameters of a live request are passed through `stringify_non_string_enums`
-/// first, which keeps such an `enum` as strings.
 pub(crate) fn process_jsonschema_for_gcp_vertex_gemini(schema: &Value) -> Value {
     let mut schema = schema.clone();
 
@@ -2721,127 +2674,6 @@ pub(crate) fn process_jsonschema_for_gcp_vertex_gemini(schema: &Value) -> Value 
 
     remove_properties(&mut schema);
     schema
-}
-
-/// The values of this schema's `enum`, if any of them is not a string.
-fn non_string_enum(schema: &Value) -> Option<&Vec<Value>> {
-    schema
-        .get("enum")?
-        .as_array()
-        .filter(|values| values.iter().any(|value| !value.is_string()))
-}
-
-/// How an `enum` value is written for Google: `30` as `"30"`, `true` as `"true"`.
-fn enum_value_text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Google accepts only string values in `enum`. A tool parameter whose `enum` holds
-/// other values is declared to Google as a string with the same values written as
-/// text: `{"type": "integer", "enum": [0, 30]}` becomes
-/// `{"type": "string", "enum": ["0", "30"]}`.
-///
-/// The arguments of calls to that tool are rewritten to match by `convert_enum_args`:
-/// to text on the way to Google, back to the tool's own values on the way out.
-/// Parameters are looked up by key under `properties` and `items`.
-fn stringify_non_string_enums(schema: &mut Value) {
-    if let Some(values) = non_string_enum(schema) {
-        let texts = values
-            .iter()
-            .map(|value| Value::String(enum_value_text(value)))
-            .collect();
-        if let Some(schema) = schema.as_object_mut() {
-            schema.insert("enum".to_string(), Value::Array(texts));
-            schema.insert("type".to_string(), Value::String("string".to_string()));
-        }
-        return;
-    }
-    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        properties.values_mut().for_each(stringify_non_string_enums);
-    }
-    if let Some(items) = schema.get_mut("items") {
-        stringify_non_string_enums(items);
-    }
-}
-
-/// Applies `convert` to every argument whose parameter in the tool's own `schema`
-/// has a non-string `enum`.
-fn convert_enum_args(schema: &Value, arg: &mut Value, convert: fn(&[Value], &mut Value)) {
-    if let Some(values) = non_string_enum(schema) {
-        convert(values, arg);
-        return;
-    }
-    match arg {
-        Value::Object(fields) => {
-            let Some(properties) = schema.get("properties") else {
-                return;
-            };
-            for (key, field) in fields {
-                if let Some(schema) = properties.get(key.as_str()) {
-                    convert_enum_args(schema, field, convert);
-                }
-            }
-        }
-        Value::Array(items) => {
-            let Some(schema) = schema.get("items") else {
-                return;
-            };
-            for item in items {
-                convert_enum_args(schema, item, convert);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// An argument holding one of the `enum` values becomes that value's text.
-fn enum_arg_to_text(values: &[Value], arg: &mut Value) {
-    if values.contains(arg) {
-        *arg = Value::String(enum_value_text(arg));
-    }
-}
-
-/// An argument holding the text of one of the `enum` values becomes that value.
-fn enum_arg_from_text(values: &[Value], arg: &mut Value) {
-    let Some(text) = arg.as_str() else {
-        return;
-    };
-    if let Some(value) = values.iter().find(|value| enum_value_text(value) == text) {
-        *arg = value.clone();
-    }
-}
-
-/// The tools the request offers the model.
-fn request_tools<'a>(request: &'a ModelInferenceRequest<'_>) -> &'a [FunctionToolDef] {
-    match request.tool_config.as_deref() {
-        Some(tool_config) => &tool_config.tools,
-        None => &[],
-    }
-}
-
-/// Puts back the tools' own values in the arguments of the calls Google returned.
-fn restore_enum_args(response: &mut GCPVertexGeminiResponse, tools: &[FunctionToolDef]) {
-    let parts = response
-        .candidates
-        .iter_mut()
-        .filter_map(|candidate| candidate.content.as_mut())
-        .flat_map(|content| content.parts.iter_mut());
-    for part in parts {
-        if let FlattenUnknown::Normal(GCPVertexGeminiResponseContentPartData::FunctionCall(
-            function_call,
-        )) = &mut part.data
-            && let Some(tool) = tools.iter().find(|tool| tool.name == function_call.name)
-        {
-            convert_enum_args(
-                &tool.parameters,
-                &mut function_call.args,
-                enum_arg_from_text,
-            );
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -3248,7 +3080,7 @@ impl<'a> TryFrom<GCPVertexGeminiResponseWithMetadata<'a>> for ProviderInferenceR
     type Error = Error;
     fn try_from(response: GCPVertexGeminiResponseWithMetadata<'a>) -> Result<Self, Self::Error> {
         let GCPVertexGeminiResponseWithMetadata {
-            mut response,
+            response,
             raw_response,
             latency,
             raw_request,
@@ -3257,7 +3089,6 @@ impl<'a> TryFrom<GCPVertexGeminiResponseWithMetadata<'a>> for ProviderInferenceR
             provider_name,
             model_inference_id,
         } = response;
-        restore_enum_args(&mut response, request_tools(generic_request));
 
         let usage_metadata = response.usage_metadata.clone().ok_or_else(|| {
             Error::new(ErrorDetails::InferenceServer {
@@ -4365,8 +4196,7 @@ mod tests {
             extra_body: Default::default(),
             ..Default::default()
         };
-        let (tools, tool_choice) =
-            prepare_tools(&request_with_tools, "gemini-2.5-pro", true).unwrap();
+        let (tools, tool_choice) = prepare_tools(&request_with_tools, "gemini-2.5-pro").unwrap();
         let tools = tools.unwrap();
         let tool_config = tool_choice.unwrap();
         assert_eq!(
@@ -4411,7 +4241,7 @@ mod tests {
             ..Default::default()
         };
         let (tools, tool_choice) =
-            prepare_tools(&request_with_tools, "gemini-2.5-flash-lite", true).unwrap();
+            prepare_tools(&request_with_tools, "gemini-2.5-flash-lite").unwrap();
         let tools = tools.unwrap();
         let tool_config = tool_choice.unwrap();
         assert_eq!(
@@ -4866,13 +4696,13 @@ mod tests {
     fn tool_parameters_drop_non_string_enum() {
         // Google answers 400 for the whole request when a tool has `enum: [0, 30, ...]`.
         let tool_def = FunctionToolDef {
-            name: "set_timer".to_string(),
-            description: "Set a timer".to_string(),
+            name: "item_update".to_string(),
+            description: "Update an item".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "update"]},
-                    "minutes": {"type": "integer", "enum": [0, 30, 60, 1440]},
+                    "reminderMinutes": {"type": "integer", "enum": [0, 30, 60, 1440]},
                     "steps": {
                         "type": "array",
                         "items": {"type": "boolean", "enum": [true]}
@@ -4892,7 +4722,7 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "update"]},
-                    "minutes": {"type": "integer"},
+                    "reminderMinutes": {"type": "integer"},
                     "steps": {
                         "type": "array",
                         "items": {"type": "boolean"}
@@ -4902,132 +4732,6 @@ mod tests {
                 "required": ["action"]
             }))),
             "a non-string `enum` should be removed, a string `enum` and a property named `enum` kept"
-        );
-    }
-
-    /// A tool whose `minutes` parameter Google rejects as declared.
-    fn timer_tool_config() -> ProviderToolCallConfig {
-        ProviderToolCallConfig {
-            tools: vec![FunctionToolDef {
-                name: "set_timer".to_string(),
-                description: "Set a timer".to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "label": {"type": "string"},
-                        "minutes": {"type": "integer", "enum": [0, 30]}
-                    }
-                }),
-                strict: false,
-            }],
-            ..Default::default()
-        }
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn request_sends_non_string_enum_as_text() {
-        let tool_config = timer_tool_config();
-        let request = ModelInferenceRequest {
-            messages: vec![
-                RequestMessage {
-                    role: Role::User,
-                    content: vec!["Tea in half an hour".to_string().into()],
-                },
-                RequestMessage {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::ToolCall(ToolCall {
-                        id: "call_1".to_string(),
-                        name: "set_timer".to_string(),
-                        arguments: r#"{"label":"tea","minutes":30}"#.to_string(),
-                    })],
-                },
-            ],
-            tool_config: Some(Cow::Borrowed(&tool_config)),
-            ..Default::default()
-        };
-        let minutes = "/tools/0/functionDeclarations/0/parameters/properties/minutes";
-        let earlier_call = "/contents/1/parts/0/function_call/args";
-
-        let live = GCPVertexGeminiRequest::new(&request, "gemini-2.5-pro", false)
-            .await
-            .expect("a live request should be built");
-        let live = serde_json::to_value(live).expect("a live request should serialize");
-        expect_that!(
-            live.pointer(minutes),
-            some(eq(&json!({"type": "string", "enum": ["0", "30"]}))),
-            "Google should be offered the same values as text"
-        );
-        expect_that!(
-            live.pointer(earlier_call),
-            some(eq(&json!({"label": "tea", "minutes": "30"}))),
-            "an earlier call should match what the tool now declares"
-        );
-
-        let batch = GCPVertexGeminiRequest::new(&request, "gemini-2.5-pro", true)
-            .await
-            .expect("a batch request should be built");
-        let batch = serde_json::to_value(batch).expect("a batch request should serialize");
-        expect_that!(
-            batch.pointer(minutes),
-            some(eq(&json!({"type": "integer"}))),
-            "batch results cannot be converted back, so a batch should keep the type"
-        );
-        expect_that!(
-            batch.pointer(earlier_call),
-            some(eq(&json!({"label": "tea", "minutes": 30}))),
-            "a batch should send an earlier call as it was made"
-        );
-    }
-
-    #[gtest]
-    fn response_restores_non_string_enum_values() {
-        let tool_config = timer_tool_config();
-        let generic_request = ModelInferenceRequest {
-            messages: vec![RequestMessage {
-                role: Role::User,
-                content: vec!["Tea in half an hour".to_string().into()],
-            }],
-            tool_config: Some(Cow::Borrowed(&tool_config)),
-            ..Default::default()
-        };
-        let raw_response = json!({
-            "candidates": [{
-                "content": {"parts": [{"functionCall": {
-                    "name": "set_timer",
-                    "args": {"label": "30", "minutes": "30"}
-                }}]},
-                "finishReason": "STOP"
-            }],
-            "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 20}
-        });
-        let response = GCPVertexGeminiResponseWithMetadata {
-            response: serde_json::from_value(raw_response.clone())
-                .expect("the response should deserialize"),
-            raw_response: raw_response.to_string(),
-            latency: Latency::NonStreaming {
-                response_time: Duration::from_secs(1),
-            },
-            raw_request: String::new(),
-            generic_request: &generic_request,
-            model_name: "gemini-pro",
-            provider_name: "gcp_vertex_gemini",
-            model_inference_id: Uuid::now_v7(),
-        };
-
-        let response: ProviderInferenceResponse = response
-            .try_into()
-            .expect("the response should be converted");
-
-        let [ContentBlockOutput::ToolCall(tool_call)] = response.output.as_slice() else {
-            panic!("expected one tool call, got {:?}", response.output);
-        };
-        let arguments: Value = serde_json::from_str(&tool_call.arguments)
-            .expect("the tool call arguments should be JSON");
-        expect_that!(
-            arguments,
-            eq(&json!({"label": "30", "minutes": 30})),
-            "the caller should get the value the tool declares; a string parameter stays text"
         );
     }
 
