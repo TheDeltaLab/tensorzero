@@ -2639,6 +2639,8 @@ pub async fn tensorzero_to_gcp_vertex_gemini_content<'a>(
 
 /// Recursively removes fields unsupported by Google's Schema spec
 /// (`$schema`, `additionalProperties`, bare `ref`) from JSON schemas.
+/// Google accepts only string values in `enum`, so an `enum` holding any other
+/// value is removed too; the field keeps its `type`.
 pub(crate) fn process_jsonschema_for_gcp_vertex_gemini(schema: &Value) -> Value {
     let mut schema = schema.clone();
 
@@ -2649,6 +2651,14 @@ pub(crate) fn process_jsonschema_for_gcp_vertex_gemini(schema: &Value) -> Value 
                 obj.remove("$schema");
                 // Bare "ref" (without $) is not a valid Google Schema field
                 obj.remove("ref");
+                // Google rejects the whole request with 400 on e.g. `enum: [0, 30]`
+                let has_non_string_enum = obj
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| values.iter().any(|v| !v.is_string()));
+                if has_non_string_enum {
+                    obj.remove("enum");
+                }
                 for (_, v) in obj.iter_mut() {
                     remove_properties(v);
                 }
@@ -4680,6 +4690,49 @@ mod tests {
         assert_eq!(function_declaration.name, "test_tool");
         assert_eq!(function_declaration.description, Some("A test tool"));
         assert_eq!(function_declaration.parameters, Some(expected_parameters));
+    }
+
+    #[gtest]
+    fn tool_parameters_drop_non_string_enum() {
+        // Google answers 400 for the whole request when a tool has `enum: [0, 30, ...]`.
+        let tool_def = FunctionToolDef {
+            name: "item_update".to_string(),
+            description: "Update an item".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "update"]},
+                    "reminderMinutes": {"type": "integer", "enum": [0, 30, 60, 1440]},
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "boolean", "enum": [true]}
+                    },
+                    "enum": {"type": "string"}
+                },
+                "required": ["action"]
+            }),
+            strict: false,
+        };
+
+        let function_declaration = GCPVertexGeminiFunctionDeclaration::from(&tool_def);
+
+        expect_that!(
+            function_declaration.parameters,
+            some(eq(&json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "update"]},
+                    "reminderMinutes": {"type": "integer"},
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "boolean"}
+                    },
+                    "enum": {"type": "string"}
+                },
+                "required": ["action"]
+            }))),
+            "a non-string `enum` should be removed, a string `enum` and a property named `enum` kept"
+        );
     }
 
     #[test]
