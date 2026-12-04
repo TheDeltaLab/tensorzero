@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 //! Serde types for OpenRouter API
 //!
 //! These types mirror the OpenRouter API request/response structures
@@ -61,7 +62,9 @@ pub enum ReasoningDetail {
     #[serde(rename = "reasoning.encrypted")]
     Encrypted {
         data: String,
-        format: String,
+        /// Optional in OpenRouter's schema; some Gemini streams omit it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
         /// Stable index for grouping streaming chunks. If present, should be used
         /// instead of array position for ID generation.
         #[serde(skip_serializing_if = "Option::is_none")]
