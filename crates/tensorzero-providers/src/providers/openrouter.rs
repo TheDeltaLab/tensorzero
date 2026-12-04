@@ -1903,7 +1903,7 @@ fn thought_to_openrouter_reasoning_details(thought: &Thought) -> Vec<OpenRouterR
         if let Some(data) = &thought.signature {
             details.push(OpenRouterReasoningDetail::Encrypted {
                 data: data.clone(),
-                format: format.unwrap_or_else(|| "raw".to_string()),
+                format,
                 index: None, // index is only used for streaming chunk grouping
             });
         }
@@ -3722,8 +3722,23 @@ mod tests {
         assert!(
             matches!(detail, OpenRouterReasoningDetail::Encrypted { data, format, .. }
                 if data == "encrypted_data_here"
-                    && format == "aes-256"),
+                    && format.as_deref() == Some("aes-256")),
             "should parse reasoning.encrypted correctly"
+        );
+
+        // OpenRouter may omit `format` on reasoning.encrypted (seen with Gemini streams)
+        let json_encrypted_no_format = json!({
+            "type": "reasoning.encrypted",
+            "data": "encrypted_data_here"
+        });
+        let detail: OpenRouterReasoningDetail = serde_json::from_value(json_encrypted_no_format)
+            .expect("reasoning.encrypted without format should parse");
+        assert!(
+            matches!(
+                detail,
+                OpenRouterReasoningDetail::Encrypted { format: None, .. }
+            ),
+            "missing format should stay None"
         );
 
         // Test parsing reasoning.summary with `index` field (sent by OpenRouter in streaming)
@@ -3840,7 +3855,7 @@ mod tests {
         // Test Encrypted conversion
         let encrypted_detail = OpenRouterReasoningDetail::Encrypted {
             data: "encrypted_blob".to_string(),
-            format: "custom".to_string(),
+            format: Some("custom".to_string()),
             index: None,
         };
         let thought = openrouter_reasoning_detail_to_thought(encrypted_detail);
@@ -3911,7 +3926,7 @@ mod tests {
         assert!(
             matches!(&details[0], OpenRouterReasoningDetail::Encrypted { data, format, index }
                 if data == "encrypted_data"
-                    && format == "aes-256"
+                    && format.as_deref() == Some("aes-256")
                     && index.is_none()),
             "should convert to Encrypted detail"
         );
@@ -3942,7 +3957,7 @@ mod tests {
         // Test that Encrypted -> Thought -> ReasoningDetail preserves data
         let original_encrypted = OpenRouterReasoningDetail::Encrypted {
             data: "encrypted_content".to_string(),
-            format: "custom_format".to_string(),
+            format: Some("custom_format".to_string()),
             index: None,
         };
         let thought = openrouter_reasoning_detail_to_thought(original_encrypted.clone());
@@ -3955,6 +3970,20 @@ mod tests {
         assert_eq!(
             roundtripped[0], original_encrypted,
             "Encrypted detail should roundtrip"
+        );
+
+        // Without format it goes back to OpenRouter without format
+        let original_encrypted_no_format = OpenRouterReasoningDetail::Encrypted {
+            data: "encrypted_content".to_string(),
+            format: None,
+            index: None,
+        };
+        let thought = openrouter_reasoning_detail_to_thought(original_encrypted_no_format.clone());
+        let roundtripped = thought_to_openrouter_reasoning_details(&thought);
+        assert_eq!(
+            roundtripped,
+            vec![original_encrypted_no_format],
+            "Encrypted detail without format should roundtrip"
         );
     }
 

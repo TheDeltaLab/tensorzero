@@ -12,7 +12,6 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use super::helpers::check_new_tool_call_name;
 use super::helpers::inject_extra_request_data_and_send_eventsource;
 use crate::providers::gcp_vertex_gemini::GCPVertexGeminiContent;
 use crate::providers::gcp_vertex_gemini::GCPVertexGeminiContentPart;
@@ -822,27 +821,17 @@ fn content_part_to_tensorzero_chunk(
         }
         FlattenUnknown::Normal(GeminiResponseContentPartData::FunctionCall(function_call)) => {
             let arguments = serialize_or_log(&function_call.args);
-            let name = check_new_tool_call_name(function_call.name, last_tool_name);
-            if name.is_some() {
-                // If a name comes from check_new_tool_call_name, we need to increment the tool call index
-                // because this is a new tool call.
-                // This will be used as a new ID so we can differentiate between tool calls.
-                let new_tool_idx = match last_tool_idx {
-                    Some(idx) => *idx + 1,
-                    None => 0,
-                };
-                *last_tool_idx = Some(new_tool_idx);
-            }
-            let id = match last_tool_idx {
-                Some(idx) => idx.to_string(),
-                None => return Err(Error::new(ErrorDetails::Inference {
-                    message: "Tool call index is not set in Google AI Studio Gemini. This should never happen. Please file a bug report: https://github.com/tensorzero/tensorzero/discussions/categories/bug-reports".to_string(),
-                })),
-            };
+            // Gemini sends each functionCall part as one complete call (`args` is a whole
+            // JSON object, never a fragment), so every part is a new tool call even when the
+            // name repeats. Keying calls by name merged parallel calls to the same tool into
+            // one call with arguments like `{...}{...}`.
+            let tool_idx = last_tool_idx.map_or(0, |idx| idx + 1);
+            *last_tool_idx = Some(tool_idx);
+            *last_tool_name = Some(function_call.name.clone());
             output.push(ContentBlockChunk::ToolCall(ToolCallChunk {
-                raw_name: name,
+                raw_name: Some(function_call.name),
                 raw_arguments: arguments,
-                id,
+                id: tool_idx.to_string(),
             }));
         }
         FlattenUnknown::Unknown(part) => {
