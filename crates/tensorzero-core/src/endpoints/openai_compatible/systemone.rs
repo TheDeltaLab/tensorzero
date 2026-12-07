@@ -559,6 +559,7 @@ mod tests {
                     model_name: Arc::from("good"),
                 }],
                 min_tokens_per_sec: None,
+                image_pricing: None,
             }],
         }
     }

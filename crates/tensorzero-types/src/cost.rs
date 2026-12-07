@@ -2,6 +2,29 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+/// Per-image prices for a single provider, model and billing region.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ImagePricing {
+    pub currency: Currency,
+    pub input_per_image: Decimal,
+    pub output_per_image: ImageOutputRates,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ImageOutputRates {
+    /// Alibaba reports the pricing tier in usage.output_image_type.
+    ByTier(std::collections::BTreeMap<String, Decimal>),
+    /// Ark reports each generated image's dimensions, including individual layers.
+    ByPixels(Vec<ImagePixelRate>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ImagePixelRate {
+    pub up_to_pixels: u64,
+    pub price: Decimal,
+}
+
 pub type UninitializedCostConfig = Vec<UninitializedCostConfigEntry>;
 
 pub type UninitializedUnifiedCostConfig =

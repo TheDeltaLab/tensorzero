@@ -971,6 +971,7 @@ mod tests {
                     },
                 ],
                 min_tokens_per_sec: None,
+                image_pricing: None,
             }],
         };
         expect_eq!(
@@ -999,6 +1000,7 @@ mod tests {
                     },
                 ],
                 min_tokens_per_sec: None,
+                image_pricing: None,
             }],
         };
         expect_eq!(
@@ -1033,6 +1035,7 @@ mod tests {
                     },
                 ],
                 min_tokens_per_sec: None,
+                image_pricing: None,
             }],
         };
         // Pinning the tail target rotates it to the head but keeps the chain

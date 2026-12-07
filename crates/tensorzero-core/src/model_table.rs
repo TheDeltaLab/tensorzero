@@ -380,6 +380,7 @@ mod tests {
                     },
                 ],
                 min_tokens_per_sec: Some(10.0),
+                image_pricing: None,
             }],
         }
     }

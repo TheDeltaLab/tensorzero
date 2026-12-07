@@ -32,6 +32,7 @@ use tensorzero_stored_config::{
     StoredFileRef, StoredMetricConfig, StoredMetricLevel, StoredMetricOptimize, StoredMetricType,
     StoredNonStreamingTimeouts, StoredStreamingTimeouts, StoredTimeoutsConfig, StoredToolConfig,
 };
+use tensorzero_types::cost::ImagePricing;
 use tracing::Span;
 use tracing::instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -1763,6 +1764,7 @@ impl Config {
                     name: Arc::from(name.as_str()),
                     task: uninit_alias.task.map(|t| Arc::from(t.as_str())),
                     min_tokens_per_sec: uninit_alias.min_tokens_per_sec,
+                    image_pricing: uninit_alias.image_pricing,
                     targets: uninit_alias
                         .targets
                         .into_iter()
@@ -2158,6 +2160,7 @@ pub struct UninitializedModelAlias {
     /// Skip a target when recent output tok/s is below this threshold.
     #[serde(default)]
     pub min_tokens_per_sec: Option<f64>,
+    pub image_pricing: Option<ImagePricing>,
 }
 
 #[serde_with::skip_serializing_none]

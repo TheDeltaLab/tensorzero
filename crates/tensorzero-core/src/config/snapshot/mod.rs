@@ -211,6 +211,23 @@ mod tests {
         );
     }
 
+    #[googletest::gtest]
+    fn test_historical_image_alias_without_pricing() {
+        let stored: StoredConfig = toml::from_str(
+            r#"
+            [model_aliases.image]
+            task = "image_generation"
+            targets = [{provider = "alibaba", model = "qwen-image-3.0"}]
+        "#,
+        )
+        .expect("legacy image alias should parse");
+        let config: UninitializedConfig = stored.try_into().expect("snapshot should load");
+        let aliases = config.model_aliases.expect("snapshot contains aliases");
+        let alias = &aliases["image"];
+        assert!(alias.image_pricing.is_none());
+        assert_eq!(alias.targets[0].model, "qwen-image-3.0");
+    }
+
     /// New snapshot with `[clickhouse] disable_automatic_migrations` should parse correctly.
     #[test]
     fn test_stored_config_with_new_clickhouse_section() {
