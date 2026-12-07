@@ -1731,11 +1731,14 @@ impl Config {
                 }
                 // Validate task is a known value
                 if let Some(ref task) = uninit_alias.task
-                    && !matches!(task.as_str(), "chat" | "embedding" | "rerank")
+                    && !matches!(
+                        task.as_str(),
+                        "chat" | "embedding" | "rerank" | "image_generation"
+                    )
                 {
                     return Err(Error::new(ErrorDetails::Config {
                         message: format!(
-                            "Model alias '{name}' has unknown task '{task}'; expected 'chat', 'embedding', or 'rerank'"
+                            "Model alias '{name}' has unknown task '{task}'; expected 'chat', 'embedding', 'rerank', or 'image_generation'"
                         ),
                     }));
                 }
@@ -1744,6 +1747,15 @@ impl Config {
                     return Err(Error::new(ErrorDetails::Config {
                         message: format!(
                             "Model alias '{name}' has no targets; at least one target is required"
+                        ),
+                    }));
+                }
+                if uninit_alias.task.as_deref() == Some("image_generation")
+                    && !matches!(uninit_alias.targets.as_slice(), [target] if target.provider == "openrouter")
+                {
+                    return Err(Error::new(ErrorDetails::Config {
+                        message: format!(
+                            "Image generation alias '{name}' requires one OpenRouter target"
                         ),
                     }));
                 }

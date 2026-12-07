@@ -9,6 +9,7 @@ use crate::function::DEFAULT_FUNCTION_NAME;
 use crate::function::EMBEDDING_FUNCTION_NAME;
 use crate::function::FunctionConfig;
 use crate::function::FunctionConfigChat;
+use crate::function::IMAGE_GENERATION_FUNCTION_NAME;
 use crate::function::RERANK_FUNCTION_NAME;
 use crate::function::SYSTEMONE_FUNCTION_NAME;
 
@@ -19,6 +20,7 @@ fn is_synthetic_function_name(function_name: &str) -> bool {
         function_name,
         DEFAULT_FUNCTION_NAME
             | EMBEDDING_FUNCTION_NAME
+            | IMAGE_GENERATION_FUNCTION_NAME
             | RERANK_FUNCTION_NAME
             | SYSTEMONE_FUNCTION_NAME
     )

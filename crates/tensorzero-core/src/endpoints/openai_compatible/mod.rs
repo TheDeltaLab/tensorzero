@@ -13,6 +13,7 @@ pub mod chat_completions;
 pub mod completions;
 pub mod embeddings;
 pub mod error;
+mod image_generations;
 pub mod infer;
 pub mod rerank;
 pub mod responses;
@@ -31,6 +32,7 @@ use async_inference::{
 use chat_completions::chat_completions_handler;
 use completions::completions_handler;
 use embeddings::embeddings_handler;
+use image_generations::image_generations_handler;
 use rerank::rerank_handler;
 use responses::responses_handler;
 use systemone::systemone_handler;
@@ -67,6 +69,11 @@ pub fn build_openai_compatible_routes() -> RouteHandlers {
             ("/v1/responses", post(responses_handler)),
             ("/openai/v1/rerank", post(rerank_handler)),
             ("/v1/rerank", post(rerank_handler)),
+            (
+                "/openai/v1/images/generations",
+                post(image_generations_handler),
+            ),
+            ("/v1/images/generations", post(image_generations_handler)),
             ("/openai/v1/reranks", post(rerank_handler)),
             ("/v1/reranks", post(rerank_handler)),
             ("/openai/v1/systemone", post(systemone_handler)),

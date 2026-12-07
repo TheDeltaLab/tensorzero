@@ -36,7 +36,8 @@ use crate::db::postgres::PostgresConnectionInfo;
 use crate::embeddings::{Embedding, EmbeddingInput};
 use crate::endpoints::inference::InferenceParams;
 use crate::function::{
-    DEFAULT_FUNCTION_NAME, EMBEDDING_FUNCTION_NAME, RERANK_FUNCTION_NAME, SYSTEMONE_FUNCTION_NAME,
+    DEFAULT_FUNCTION_NAME, EMBEDDING_FUNCTION_NAME, IMAGE_GENERATION_FUNCTION_NAME,
+    RERANK_FUNCTION_NAME, SYSTEMONE_FUNCTION_NAME,
 };
 use crate::inference::types::extra_body::UnfilteredInferenceExtraBody;
 use crate::inference::types::{
@@ -48,6 +49,7 @@ use crate::observability_tags::apply_usage_observability_tags;
 
 pub(crate) const ENDPOINT_TAG: &str = "tensorzero::endpoint";
 pub(crate) const EMBEDDINGS_ENDPOINT: &str = "embeddings";
+pub(crate) const IMAGE_GENERATION_ENDPOINT: &str = "image_generation";
 pub(crate) const RERANK_ENDPOINT: &str = "rerank";
 pub(crate) const SYSTEMONE_ENDPOINT: &str = "systemone";
 
@@ -55,6 +57,9 @@ pub(crate) const SYSTEMONE_ENDPOINT: &str = "systemone";
 pub(crate) enum StandaloneInput {
     Embeddings {
         texts: Vec<String>,
+    },
+    ImageGeneration {
+        prompt: String,
     },
     Rerank {
         query: String,
@@ -238,6 +243,7 @@ async fn write_standalone_inference(
 pub(crate) fn function_name_for_endpoint(endpoint: &str) -> &'static str {
     match endpoint {
         EMBEDDINGS_ENDPOINT => EMBEDDING_FUNCTION_NAME,
+        IMAGE_GENERATION_ENDPOINT => IMAGE_GENERATION_FUNCTION_NAME,
         RERANK_ENDPOINT => RERANK_FUNCTION_NAME,
         SYSTEMONE_ENDPOINT => SYSTEMONE_FUNCTION_NAME,
         _ => DEFAULT_FUNCTION_NAME,
@@ -351,6 +357,9 @@ fn rerank_results(body: &Value) -> Vec<Value> {
 fn stored_input_from_standalone(input: &StandaloneInput) -> StoredInput {
     match input {
         StandaloneInput::Embeddings { texts } => texts_to_stored_input(texts),
+        StandaloneInput::ImageGeneration { prompt } => {
+            texts_to_stored_input(std::slice::from_ref(prompt))
+        }
         StandaloneInput::Rerank { query, documents } => StoredInput {
             system: Some(System::Text(query.clone())),
             messages: documents
@@ -376,6 +385,9 @@ fn stored_input_from_standalone(input: &StandaloneInput) -> StoredInput {
 fn request_messages_from_standalone(input: &StandaloneInput) -> Vec<RequestMessage> {
     match input {
         StandaloneInput::Embeddings { texts } => texts_to_request_messages(texts),
+        StandaloneInput::ImageGeneration { prompt } => {
+            texts_to_request_messages(std::slice::from_ref(prompt))
+        }
         StandaloneInput::Rerank { query, documents } => {
             let mut texts = Vec::with_capacity(documents.len() + 1);
             texts.push(query.clone());
