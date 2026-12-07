@@ -31,6 +31,7 @@ impl From<&UninitializedModelAlias> for StoredModelAlias {
         Self {
             task: a.task.clone(),
             min_tokens_per_sec: a.min_tokens_per_sec,
+            image_pricing: a.image_pricing.clone(),
             targets: a
                 .targets
                 .iter()

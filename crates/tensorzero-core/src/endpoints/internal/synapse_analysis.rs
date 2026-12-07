@@ -11,7 +11,10 @@ use sqlx::QueryBuilder;
 use tracing::instrument;
 
 use crate::error::{Error, ErrorDetails};
-use crate::function::{EMBEDDING_FUNCTION_NAME, RERANK_FUNCTION_NAME, SYSTEMONE_FUNCTION_NAME};
+use crate::function::{
+    EMBEDDING_FUNCTION_NAME, IMAGE_GENERATION_FUNCTION_NAME, RERANK_FUNCTION_NAME,
+    SYSTEMONE_FUNCTION_NAME,
+};
 use crate::observability_tags::API_KEY_PUBLIC_ID_TAG;
 use crate::utils::gateway::{AppState, AppStateData};
 
@@ -357,6 +360,7 @@ fn require_pool(app_state: &AppStateData) -> Result<&sqlx::PgPool, Error> {
 fn exclude_non_chat_functions(query_builder: &mut QueryBuilder<sqlx::Postgres>) {
     for function_name in [
         EMBEDDING_FUNCTION_NAME,
+        IMAGE_GENERATION_FUNCTION_NAME,
         RERANK_FUNCTION_NAME,
         SYSTEMONE_FUNCTION_NAME,
     ] {

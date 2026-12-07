@@ -1,6 +1,7 @@
 // Modified by Delta-AI under Apache 2.0
 use serde::Serialize;
 use std::sync::Arc;
+use tensorzero_types::cost::ImagePricing;
 
 /// A single target within an alias: which provider + model to try.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -25,6 +26,9 @@ pub struct ModelAlias {
     /// Skip a candidate when recent output tok/s is strictly below this value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_tokens_per_sec: Option<f64>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub image_pricing: Option<ImagePricing>,
 }
 
 /// Lookup table for model aliases, shared across chat/embedding/rerank tables.
@@ -83,6 +87,7 @@ mod tests {
                 })
                 .collect(),
             min_tokens_per_sec: None,
+            image_pricing: None,
         }
     }
 

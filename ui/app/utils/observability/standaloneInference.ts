@@ -9,6 +9,7 @@ import type {
 import {
   DEFAULT_FUNCTION,
   EMBEDDING_FUNCTION,
+  IMAGE_GENERATION_FUNCTION,
   RERANK_FUNCTION,
   SYSTEMONE_FUNCTION,
 } from "~/utils/constants";
@@ -20,7 +21,8 @@ export type ObservabilityInferenceKind =
   | "json"
   | "embedding"
   | "rerank"
-  | "systemone";
+  | "systemone"
+  | "image_generation";
 
 type InferenceInput = Input | StoredInput;
 
@@ -38,6 +40,12 @@ export function observabilityInferenceKind(args: {
   }
   if (endpoint === "systemone" || args.functionName === SYSTEMONE_FUNCTION) {
     return "systemone";
+  }
+  if (
+    endpoint === "image_generation" ||
+    args.functionName === IMAGE_GENERATION_FUNCTION
+  ) {
+    return "image_generation";
   }
   if (args.functionType === "json") {
     return "json";
@@ -58,14 +66,20 @@ export function inferenceKindFromStored(
 export function isStandaloneInferenceKind(
   kind: ObservabilityInferenceKind,
 ): boolean {
-  return kind === "embedding" || kind === "rerank" || kind === "systemone";
+  return (
+    kind === "embedding" ||
+    kind === "rerank" ||
+    kind === "systemone" ||
+    kind === "image_generation"
+  );
 }
 
 export function isStandaloneFunctionName(functionName: string): boolean {
   return (
     functionName === EMBEDDING_FUNCTION ||
     functionName === RERANK_FUNCTION ||
-    functionName === SYSTEMONE_FUNCTION
+    functionName === SYSTEMONE_FUNCTION ||
+    functionName === IMAGE_GENERATION_FUNCTION
   );
 }
 
@@ -76,7 +90,7 @@ export function variantTypeForKind(
 ): string {
   if (kind === "embedding") return "embedding";
   if (kind === "rerank") return "rerank";
-  if (kind === "systemone") return "systemone";
+  if (kind === "systemone" || kind === "image_generation") return kind;
   if (configuredType) return configuredType;
   return functionName === DEFAULT_FUNCTION ? "chat_completion" : "unknown";
 }
@@ -110,7 +124,8 @@ export type SystemOneOutputView = {
 export type StandaloneOutputView =
   | EmbeddingOutputView
   | RerankOutputView
-  | SystemOneOutputView;
+  | SystemOneOutputView
+  | { kind: "image_generation"; summary: string };
 
 function firstOutputText(
   output: StoredInference["output"] | undefined,
@@ -177,6 +192,23 @@ export function parseStandaloneOutput(
   const text = firstOutputText(inference.output);
   if (!text) return undefined;
   const json = parseJsonObject(text);
+
+  if (kind === "image_generation") {
+    const count = asNumber(json?.count);
+    const sizes = Array.isArray(json?.output_sizes)
+      ? json.output_sizes.filter(
+          (size): size is string => typeof size === "string",
+        )
+      : [];
+    const summary =
+      count === undefined
+        ? text
+        : `${count} ${count === 1 ? "image" : "images"} generated`;
+    return {
+      kind,
+      summary: sizes.length ? `${summary} · ${sizes.join(", ")}` : summary,
+    };
+  }
 
   if (kind === "embedding") {
     if (json?.kind === "embedding") {
@@ -250,7 +282,7 @@ function contentText(content: {
   return undefined;
 }
 
-function messageTexts(input?: InferenceInput): string[] {
+export function messageTexts(input?: InferenceInput): string[] {
   if (!input) return [];
   return input.messages.flatMap((message) =>
     message.content.flatMap((block) => {
@@ -266,10 +298,6 @@ function systemText(system?: System): string | undefined {
 
 const QUERY_PREFIX = /^Query:\s*/;
 const DOCUMENT_PREFIX = /^Document \d+:\s*/;
-
-export function embeddingInputTexts(input?: InferenceInput): string[] {
-  return messageTexts(input);
-}
 
 export function systemoneInputView(input?: InferenceInput): {
   state: string;

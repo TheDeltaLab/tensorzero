@@ -13,6 +13,7 @@ pub mod chat_completions;
 pub mod completions;
 pub mod embeddings;
 pub mod error;
+mod image_generations;
 pub mod infer;
 pub mod rerank;
 pub mod responses;
@@ -31,6 +32,7 @@ use async_inference::{
 use chat_completions::chat_completions_handler;
 use completions::completions_handler;
 use embeddings::embeddings_handler;
+use image_generations::image_generations_handler;
 use rerank::rerank_handler;
 use responses::responses_handler;
 use systemone::systemone_handler;
@@ -39,11 +41,25 @@ use axum::Router;
 use axum::routing::{get, post};
 
 use crate::endpoints::RouteHandlers;
+use crate::error::{Error, ErrorDetails};
 #[expect(
     clippy::disallowed_types,
     reason = "router extension trait must be implemented for Router<SwappableAppStateData>"
 )]
 use crate::utils::gateway::SwappableAppStateData;
+use url::Url;
+
+fn join_path(base: &Url, segment: &str) -> Result<Url, Error> {
+    let mut url = base.clone();
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    url.join(segment).map_err(|e| {
+        Error::new(ErrorDetails::InvalidBaseUrl {
+            message: e.to_string(),
+        })
+    })
+}
 
 /// Constructs (but does not register) all of our OpenAI-compatible endpoints.
 /// The `RouterExt::register_openai_compatible_routes` is a convenience method
@@ -67,6 +83,11 @@ pub fn build_openai_compatible_routes() -> RouteHandlers {
             ("/v1/responses", post(responses_handler)),
             ("/openai/v1/rerank", post(rerank_handler)),
             ("/v1/rerank", post(rerank_handler)),
+            (
+                "/openai/v1/images/generations",
+                post(image_generations_handler),
+            ),
+            ("/v1/images/generations", post(image_generations_handler)),
             ("/openai/v1/reranks", post(rerank_handler)),
             ("/v1/reranks", post(rerank_handler)),
             ("/openai/v1/systemone", post(systemone_handler)),
@@ -137,6 +158,8 @@ mod tests {
         for path in [
             "/openai/v1/chat/completions",
             "/v1/chat/completions",
+            "/openai/v1/images/generations",
+            "/v1/images/generations",
             "/openai/v1/embeddings",
             "/v1/embeddings",
             "/openai/v1/completions",

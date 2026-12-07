@@ -1694,3 +1694,34 @@ targets = [
     .unwrap();
     assert_that!(response.status(), eq(StatusCode::INTERNAL_SERVER_ERROR));
 }
+
+#[gtest]
+#[tokio::test]
+async fn image_generation_routes_reject_unconfigured_model_before_dispatch() {
+    let client = Client::new();
+    for path in ["/v1/images/generations", "/openai/v1/images/generations"] {
+        let response = client
+            .post(get_gateway_endpoint(path))
+            .header("x-tensorzero-request-id", "image-route-test")
+            .json(&json!({"model": "unconfigured-image-model", "prompt": "blue circle", "stream": null}))
+            .send()
+            .await
+            .expect("image generation route should respond");
+        expect_eq!(response.status(), StatusCode::BAD_REQUEST);
+        expect_eq!(
+            response
+                .headers()
+                .get("x-tensorzero-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("image-route-test")
+        );
+        let body: Value = response
+            .json()
+            .await
+            .expect("expected an OpenAI-style error");
+        expect_that!(
+            body["error"]["message"].as_str(),
+            some(contains_substring("Unknown image generation model"))
+        );
+    }
+}

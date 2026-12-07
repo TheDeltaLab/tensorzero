@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::config::UninitializedModelAliasTarget;
 use crate::config::gateway::UninitializedGatewayConfig;
 use crate::config::provider_types::ProviderTypesConfig;
 use crate::config::{
@@ -39,6 +40,26 @@ use crate::config::{
 use crate::inference::types::storage::StorageKind;
 use crate::model::UninitializedModelConfig;
 use crate::rate_limiting::UninitializedRateLimitingConfig;
+
+use tensorzero_stored_config::StoredModelAlias;
+
+impl From<StoredModelAlias> for UninitializedModelAlias {
+    fn from(stored: StoredModelAlias) -> Self {
+        Self {
+            task: stored.task,
+            min_tokens_per_sec: stored.min_tokens_per_sec,
+            image_pricing: stored.image_pricing,
+            targets: stored
+                .targets
+                .into_iter()
+                .map(|t| UninitializedModelAliasTarget {
+                    provider: t.provider,
+                    model: t.model,
+                })
+                .collect(),
+        }
+    }
+}
 
 /// Top-level stored config type.
 ///
@@ -76,7 +97,10 @@ pub struct StoredConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rerank_models: HashMap<Arc<str>, crate::config::rerank::UninitializedRerankModelConfig>,
     #[serde(default)]
-    pub model_aliases: HashMap<String, UninitializedModelAlias>,
+    pub model_aliases: HashMap<String, StoredModelAlias>,
+    // Older snapshot readers reject both the image task and its price fields on model_aliases.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub image_generation_aliases: HashMap<String, StoredModelAlias>,
     // The following names should **not** be reused:
     // - evaluators
 }
@@ -99,6 +123,11 @@ impl From<UninitializedConfig> for StoredConfig {
             rerank_models,
             model_aliases,
         } = config;
+        let (image_generation_aliases, model_aliases) = model_aliases
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, alias)| (name, StoredModelAlias::from(&alias)))
+            .partition(|(_, alias)| alias.task.as_deref() == Some("image_generation"));
 
         Self {
             gateway: gateway.unwrap_or_default().into(),
@@ -117,7 +146,8 @@ impl From<UninitializedConfig> for StoredConfig {
                 .map(|(k, v)| (k, v.into()))
                 .collect(),
             rerank_models: rerank_models.unwrap_or_default(),
-            model_aliases: model_aliases.unwrap_or_default(),
+            model_aliases,
+            image_generation_aliases,
         }
     }
 }
@@ -141,6 +171,7 @@ impl TryFrom<StoredConfig> for UninitializedConfig {
             embedding_models,
             rerank_models,
             model_aliases,
+            image_generation_aliases,
         } = stored;
 
         // Migrate deprecated `gateway.observability.disable_automatic_migrations`
@@ -160,7 +191,13 @@ impl TryFrom<StoredConfig> for UninitializedConfig {
             postgres: Some(postgres),
             object_storage,
             models: Some(models),
-            model_aliases: Some(model_aliases),
+            model_aliases: Some(
+                model_aliases
+                    .into_iter()
+                    .chain(image_generation_aliases)
+                    .map(|(name, alias)| (name, alias.into()))
+                    .collect(),
+            ),
             functions: Some(functions),
             metrics: Some(metrics),
             tools: Some(tools),
@@ -208,6 +245,72 @@ mod tests {
                 .disable_automatic_migrations,
             Some(true),
             "deprecated field should be migrated to clickhouse config"
+        );
+    }
+
+    #[googletest::gtest]
+    fn test_historical_image_alias_without_pricing() {
+        let stored: StoredConfig = toml::from_str(
+            r#"
+            [model_aliases.image]
+            task = "image_generation"
+            targets = [{provider = "alibaba", model = "qwen-image-3.0"}]
+        "#,
+        )
+        .expect("legacy image alias should parse");
+        let config: UninitializedConfig = stored.try_into().expect("snapshot should load");
+        let aliases = config.model_aliases.expect("snapshot contains aliases");
+        let alias = &aliases["image"];
+        assert!(alias.image_pricing.is_none());
+        assert_eq!(alias.targets[0].model, "qwen-image-3.0");
+    }
+
+    #[gtest]
+    fn image_aliases_are_omitted_from_the_legacy_snapshot_alias_table() {
+        let config: UninitializedConfig = toml::from_str(
+            r#"
+            [model_aliases.chat]
+            task = "chat"
+            targets = [{provider = "alibaba", model = "chat"}]
+            [model_aliases.image]
+            task = "image_generation"
+            targets = [{provider = "alibaba", model = "qwen-image-3.0"}]
+            [model_aliases.image.image_pricing]
+            currency = "CNY"
+            input_per_image = "0.02"
+            output_per_image = { qima_output_1k = "0.18" }
+        "#,
+        )
+        .expect("valid config");
+        let snapshot = StoredConfig::from(config);
+        expect_that!(snapshot.model_aliases.contains_key("chat"), eq(true));
+        expect_that!(snapshot.model_aliases.contains_key("image"), eq(false));
+        let alias = &snapshot.image_generation_aliases["image"];
+        expect_that!(
+            alias.image_pricing.as_ref().map(|p| p.currency),
+            eq(Some(tensorzero_types::Currency::CNY))
+        );
+    }
+
+    #[gtest]
+    fn historical_image_pricing_in_the_model_alias_table_is_loaded() {
+        let stored: StoredConfig = toml::from_str(
+            r#"
+            [model_aliases.image]
+            task = "image_generation"
+            targets = [{provider = "alibaba", model = "qwen-image-3.0"}]
+            [model_aliases.image.image_pricing]
+            currency = "CNY"
+            input_per_image = "0.02"
+            output_per_image = { qima_output_1k = "0.18" }
+        "#,
+        )
+        .expect("old snapshot should parse");
+        let config: UninitializedConfig = stored.try_into().expect("old snapshot should load");
+        let aliases = config.model_aliases.expect("image alias");
+        expect_that!(
+            aliases["image"].image_pricing.as_ref().map(|p| p.currency),
+            eq(Some(tensorzero_types::Currency::CNY))
         );
     }
 

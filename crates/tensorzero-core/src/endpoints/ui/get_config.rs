@@ -476,6 +476,7 @@ mod tests {
                     model: "deepseek-v4-flash".to_string(),
                 }],
                 min_tokens_per_sec: None,
+                image_pricing: None,
             },
         );
         map.insert(
@@ -484,6 +485,7 @@ mod tests {
                 task: Some("rerank".to_string()),
                 targets: vec![],
                 min_tokens_per_sec: None,
+                image_pricing: None,
             },
         );
 

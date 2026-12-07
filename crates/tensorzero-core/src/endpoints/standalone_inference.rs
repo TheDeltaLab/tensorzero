@@ -18,11 +18,12 @@
 //! vectors is not persisted — only the count/dimensions payload and the
 //! provider `raw_request`).
 
+use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_util::task::TaskTracker;
 use tracing_futures::Instrument;
 use uuid::Uuid;
@@ -36,7 +37,8 @@ use crate::db::postgres::PostgresConnectionInfo;
 use crate::embeddings::{Embedding, EmbeddingInput};
 use crate::endpoints::inference::InferenceParams;
 use crate::function::{
-    DEFAULT_FUNCTION_NAME, EMBEDDING_FUNCTION_NAME, RERANK_FUNCTION_NAME, SYSTEMONE_FUNCTION_NAME,
+    DEFAULT_FUNCTION_NAME, EMBEDDING_FUNCTION_NAME, IMAGE_GENERATION_FUNCTION_NAME,
+    RERANK_FUNCTION_NAME, SYSTEMONE_FUNCTION_NAME,
 };
 use crate::inference::types::extra_body::UnfilteredInferenceExtraBody;
 use crate::inference::types::{
@@ -48,6 +50,7 @@ use crate::observability_tags::apply_usage_observability_tags;
 
 pub(crate) const ENDPOINT_TAG: &str = "tensorzero::endpoint";
 pub(crate) const EMBEDDINGS_ENDPOINT: &str = "embeddings";
+pub(crate) const IMAGE_GENERATION_ENDPOINT: &str = "image_generation";
 pub(crate) const RERANK_ENDPOINT: &str = "rerank";
 pub(crate) const SYSTEMONE_ENDPOINT: &str = "systemone";
 
@@ -55,6 +58,9 @@ pub(crate) const SYSTEMONE_ENDPOINT: &str = "systemone";
 pub(crate) enum StandaloneInput {
     Embeddings {
         texts: Vec<String>,
+    },
+    ImageGeneration {
+        prompt: String,
     },
     Rerank {
         query: String,
@@ -238,6 +244,7 @@ async fn write_standalone_inference(
 pub(crate) fn function_name_for_endpoint(endpoint: &str) -> &'static str {
     match endpoint {
         EMBEDDINGS_ENDPOINT => EMBEDDING_FUNCTION_NAME,
+        IMAGE_GENERATION_ENDPOINT => IMAGE_GENERATION_FUNCTION_NAME,
         RERANK_ENDPOINT => RERANK_FUNCTION_NAME,
         SYSTEMONE_ENDPOINT => SYSTEMONE_FUNCTION_NAME,
         _ => DEFAULT_FUNCTION_NAME,
@@ -311,6 +318,33 @@ pub(crate) fn systemone_output_payload(body: &Value) -> String {
     .to_string()
 }
 
+pub(crate) fn overlay_standalone_usage(obj: &mut Map<String, Value>, usage: &Usage) {
+    let usage_value = obj.entry("usage").or_insert_with(|| json!({}));
+    let Some(map) = usage_value.as_object_mut() else {
+        return;
+    };
+    if let Some(tokens) = usage.input_tokens {
+        map.entry("input_tokens").or_insert(json!(tokens));
+    }
+    if let Some(tokens) = usage.output_tokens {
+        map.entry("output_tokens").or_insert(json!(tokens));
+    }
+    if let Some(cost) = usage.cost {
+        map.insert("tensorzero_cost".to_string(), json!(decimal_as_f64(cost)));
+        let currency = usage.currency.unwrap_or(tensorzero_types::Currency::USD);
+        map.insert("tensorzero_currency".to_string(), json!(currency.as_str()));
+        map.insert(
+            "tensorzero_costs".to_string(),
+            json!({ currency.as_str(): decimal_as_f64(cost) }),
+        );
+    }
+}
+
+fn decimal_as_f64(value: Decimal) -> f64 {
+    use rust_decimal::prelude::ToPrimitive;
+    value.to_f64().unwrap_or(0.0)
+}
+
 pub(crate) fn usage_from_json(value: &Value) -> Usage {
     let Some(usage) = value.get("usage") else {
         return Usage::default();
@@ -351,6 +385,9 @@ fn rerank_results(body: &Value) -> Vec<Value> {
 fn stored_input_from_standalone(input: &StandaloneInput) -> StoredInput {
     match input {
         StandaloneInput::Embeddings { texts } => texts_to_stored_input(texts),
+        StandaloneInput::ImageGeneration { prompt } => {
+            texts_to_stored_input(std::slice::from_ref(prompt))
+        }
         StandaloneInput::Rerank { query, documents } => StoredInput {
             system: Some(System::Text(query.clone())),
             messages: documents
@@ -376,6 +413,9 @@ fn stored_input_from_standalone(input: &StandaloneInput) -> StoredInput {
 fn request_messages_from_standalone(input: &StandaloneInput) -> Vec<RequestMessage> {
     match input {
         StandaloneInput::Embeddings { texts } => texts_to_request_messages(texts),
+        StandaloneInput::ImageGeneration { prompt } => {
+            texts_to_request_messages(std::slice::from_ref(prompt))
+        }
         StandaloneInput::Rerank { query, documents } => {
             let mut texts = Vec::with_capacity(documents.len() + 1);
             texts.push(query.clone());

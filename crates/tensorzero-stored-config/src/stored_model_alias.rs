@@ -1,5 +1,6 @@
 // Modified by Delta-AI under Apache 2.0
 use serde::{Deserialize, Serialize};
+use tensorzero_types::cost::ImagePricing;
 
 /// Schema revision for `tensorzero.model_aliases_configs`.
 pub const STORED_MODEL_ALIAS_CONFIG_SCHEMA_REVISION: i32 = 1;
@@ -17,6 +18,7 @@ pub struct StoredModelAlias {
     pub task: Option<String>,
     pub targets: Vec<StoredModelAliasTarget>,
     pub min_tokens_per_sec: Option<f64>,
+    pub image_pricing: Option<ImagePricing>,
 }
 
 #[cfg(test)]
@@ -33,6 +35,7 @@ mod tests {
                 model: "gpt-4o-mini".into(),
             }],
             min_tokens_per_sec: None,
+            image_pricing: None,
         };
         let json = serde_json::to_string(&alias).expect("serialize");
         let back: StoredModelAlias = serde_json::from_str(&json).expect("deserialize");
@@ -45,6 +48,7 @@ mod tests {
             task: None,
             targets: vec![],
             min_tokens_per_sec: None,
+            image_pricing: None,
         };
         let json = serde_json::to_string(&alias).expect("serialize");
         let back: StoredModelAlias = serde_json::from_str(&json).expect("deserialize");
