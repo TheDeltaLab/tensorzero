@@ -1702,11 +1702,19 @@ async fn image_generation_routes_reject_unconfigured_model_before_dispatch() {
     for path in ["/v1/images/generations", "/openai/v1/images/generations"] {
         let response = client
             .post(get_gateway_endpoint(path))
-            .json(&json!({"model": "unconfigured-image-model", "prompt": "blue circle"}))
+            .header("x-tensorzero-request-id", "image-route-test")
+            .json(&json!({"model": "unconfigured-image-model", "prompt": "blue circle", "stream": null}))
             .send()
             .await
             .expect("image generation route should respond");
         expect_eq!(response.status(), StatusCode::BAD_REQUEST);
+        expect_eq!(
+            response
+                .headers()
+                .get("x-tensorzero-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("image-route-test")
+        );
         let body: Value = response
             .json()
             .await

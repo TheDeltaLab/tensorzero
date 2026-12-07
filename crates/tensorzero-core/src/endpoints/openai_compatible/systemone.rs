@@ -32,7 +32,7 @@ use url::Url;
 
 use crate::endpoints::standalone_inference::{
     SYSTEMONE_ENDPOINT, StandaloneInferenceRecord, StandaloneInput,
-    maybe_write_standalone_inference, systemone_output_payload,
+    maybe_write_standalone_inference, overlay_standalone_usage, systemone_output_payload,
 };
 use crate::error::{Error, ErrorDetails};
 use crate::http::TensorzeroHttpClient;
@@ -41,12 +41,12 @@ use crate::model::openai_compatible_shorthand_api_base;
 use crate::model_alias::ModelAliasTable;
 use crate::utils::gateway::{AppState, AppStateData};
 
-use super::OpenAIStructuredJson;
 use super::infer::error_response;
 use super::synapse::{
     SynapseRequestContext, overlay_compat_headers, resolve_openai_compatible_model,
     run_with_request_timeout, served_by_from_model_name,
 };
+use super::{OpenAIStructuredJson, join_path};
 
 const TENSORZERO_MODEL_NAME_PREFIX: &str = "tensorzero::model_name::";
 /// $0.042 per million input tokens. Output tokens are free.
@@ -131,7 +131,9 @@ pub async fn systemone_handler(
 
     if status.is_success() {
         let usage = usage_from_systemone(&provider_name, &body);
-        overlay_systemone_usage(&mut body, &usage);
+        if let Some(obj) = body.as_object_mut() {
+            overlay_standalone_usage(obj, &usage);
+        }
         let mut episode_id = None;
         let mut tags = HashMap::new();
         if let Err(error) = overlay_compat_headers(&headers, &mut episode_id, &mut tags) {
@@ -373,18 +375,6 @@ fn alibaba_systemone_url() -> Result<Url, Error> {
     join_path(&base, "systemone")
 }
 
-fn join_path(base: &Url, segment: &str) -> Result<Url, Error> {
-    let mut url = base.clone();
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    url.join(segment).map_err(|e| {
-        Error::new(ErrorDetails::InvalidBaseUrl {
-            message: e.to_string(),
-        })
-    })
-}
-
 fn build_upstream_body(
     upstream_model: &str,
     state: &Value,
@@ -446,36 +436,6 @@ fn json_decimal(value: &Value) -> Option<Decimal> {
         Value::String(text) => text.parse().ok(),
         _ => None,
     }
-}
-
-fn overlay_systemone_usage(body: &mut Value, usage: &Usage) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    let usage_value = obj.entry("usage").or_insert_with(|| json!({}));
-    let Some(map) = usage_value.as_object_mut() else {
-        return;
-    };
-    if let Some(tokens) = usage.input_tokens {
-        map.entry("input_tokens").or_insert(json!(tokens));
-    }
-    if let Some(tokens) = usage.output_tokens {
-        map.entry("output_tokens").or_insert(json!(tokens));
-    }
-    if let Some(cost) = usage.cost {
-        map.insert("tensorzero_cost".to_string(), json!(decimal_as_f64(cost)));
-        let currency = usage.currency.unwrap_or(tensorzero_types::Currency::USD);
-        map.insert("tensorzero_currency".to_string(), json!(currency.as_str()));
-        map.insert(
-            "tensorzero_costs".to_string(),
-            json!({ currency.as_str(): decimal_as_f64(cost) }),
-        );
-    }
-}
-
-fn decimal_as_f64(value: Decimal) -> f64 {
-    use rust_decimal::prelude::ToPrimitive;
-    value.to_f64().unwrap_or(0.0)
 }
 
 fn state_text(state: &Value) -> String {

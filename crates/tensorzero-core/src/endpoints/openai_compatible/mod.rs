@@ -41,11 +41,25 @@ use axum::Router;
 use axum::routing::{get, post};
 
 use crate::endpoints::RouteHandlers;
+use crate::error::{Error, ErrorDetails};
 #[expect(
     clippy::disallowed_types,
     reason = "router extension trait must be implemented for Router<SwappableAppStateData>"
 )]
 use crate::utils::gateway::SwappableAppStateData;
+use url::Url;
+
+fn join_path(base: &Url, segment: &str) -> Result<Url, Error> {
+    let mut url = base.clone();
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    url.join(segment).map_err(|e| {
+        Error::new(ErrorDetails::InvalidBaseUrl {
+            message: e.to_string(),
+        })
+    })
+}
 
 /// Constructs (but does not register) all of our OpenAI-compatible endpoints.
 /// The `RouterExt::register_openai_compatible_routes` is a convenience method
@@ -144,6 +158,8 @@ mod tests {
         for path in [
             "/openai/v1/chat/completions",
             "/v1/chat/completions",
+            "/openai/v1/images/generations",
+            "/v1/images/generations",
             "/openai/v1/embeddings",
             "/v1/embeddings",
             "/openai/v1/completions",

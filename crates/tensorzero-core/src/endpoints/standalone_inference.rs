@@ -18,11 +18,12 @@
 //! vectors is not persisted — only the count/dimensions payload and the
 //! provider `raw_request`).
 
+use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_util::task::TaskTracker;
 use tracing_futures::Instrument;
 use uuid::Uuid;
@@ -315,6 +316,33 @@ pub(crate) fn systemone_output_payload(body: &Value) -> String {
         "summary": summary,
     })
     .to_string()
+}
+
+pub(crate) fn overlay_standalone_usage(obj: &mut Map<String, Value>, usage: &Usage) {
+    let usage_value = obj.entry("usage").or_insert_with(|| json!({}));
+    let Some(map) = usage_value.as_object_mut() else {
+        return;
+    };
+    if let Some(tokens) = usage.input_tokens {
+        map.entry("input_tokens").or_insert(json!(tokens));
+    }
+    if let Some(tokens) = usage.output_tokens {
+        map.entry("output_tokens").or_insert(json!(tokens));
+    }
+    if let Some(cost) = usage.cost {
+        map.insert("tensorzero_cost".to_string(), json!(decimal_as_f64(cost)));
+        let currency = usage.currency.unwrap_or(tensorzero_types::Currency::USD);
+        map.insert("tensorzero_currency".to_string(), json!(currency.as_str()));
+        map.insert(
+            "tensorzero_costs".to_string(),
+            json!({ currency.as_str(): decimal_as_f64(cost) }),
+        );
+    }
+}
+
+fn decimal_as_f64(value: Decimal) -> f64 {
+    use rust_decimal::prelude::ToPrimitive;
+    value.to_f64().unwrap_or(0.0)
 }
 
 pub(crate) fn usage_from_json(value: &Value) -> Usage {

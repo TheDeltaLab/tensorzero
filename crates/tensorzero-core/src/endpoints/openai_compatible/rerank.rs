@@ -41,12 +41,12 @@ use crate::model::{SILICONFLOW_DEFAULT_API_ROOT, openai_compatible_shorthand_api
 use crate::model_alias::{ModelAlias, ModelAliasTable};
 use crate::utils::gateway::{AppState, AppStateData};
 
-use super::OpenAIStructuredJson;
 use super::infer::error_response;
 use super::synapse::{
     SynapseRequestContext, overlay_compat_headers, resolve_openai_compatible_model,
     run_with_request_timeout, served_by_from_model_name,
 };
+use super::{OpenAIStructuredJson, join_path};
 
 /// DashScope rerank is on `compatible-api`, not the chat `compatible-mode` host.
 const ALIBABA_RERANK_DEFAULT_API_ROOT: &str = "https://dashscope.aliyuncs.com/compatible-api";
@@ -638,18 +638,6 @@ fn rerank_upstream(provider: &str) -> Result<(Url, &'static str), Error> {
             message: format!("Rerank is not configured for provider `{other}`"),
         })),
     }
-}
-
-fn join_path(base: &Url, segment: &str) -> Result<Url, Error> {
-    let mut url = base.clone();
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    url.join(segment).map_err(|e| {
-        Error::new(ErrorDetails::InvalidBaseUrl {
-            message: e.to_string(),
-        })
-    })
 }
 
 fn unwrap_dashscope_results(json: &mut Value) {

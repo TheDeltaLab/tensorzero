@@ -32,7 +32,7 @@ use tensorzero_stored_config::{
     StoredFileRef, StoredMetricConfig, StoredMetricLevel, StoredMetricOptimize, StoredMetricType,
     StoredNonStreamingTimeouts, StoredStreamingTimeouts, StoredTimeoutsConfig, StoredToolConfig,
 };
-use tensorzero_types::cost::ImagePricing;
+use tensorzero_types::cost::{ImageOutputRates, ImagePricing};
 use tracing::Span;
 use tracing::instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -1760,6 +1760,7 @@ impl Config {
                         ),
                     }));
                 }
+                uninit_alias.validate_image_pricing(&name)?;
                 table.aliases.push(ModelAlias {
                     name: Arc::from(name.as_str()),
                     task: uninit_alias.task.map(|t| Arc::from(t.as_str())),
@@ -2161,6 +2162,54 @@ pub struct UninitializedModelAlias {
     #[serde(default)]
     pub min_tokens_per_sec: Option<f64>,
     pub image_pricing: Option<ImagePricing>,
+}
+
+impl UninitializedModelAlias {
+    fn validate_image_pricing(&self, name: &str) -> Result<(), Error> {
+        let Some(pricing) = &self.image_pricing else {
+            return Ok(());
+        };
+        let invalid = |reason: &str| {
+            Error::new(ErrorDetails::Config {
+                message: format!("Invalid image_pricing for model alias '{name}': {reason}"),
+            })
+        };
+        if self.task.as_deref() != Some("image_generation") {
+            return Err(invalid("pricing requires an image_generation alias"));
+        }
+        if pricing.input_per_image.is_sign_negative() {
+            return Err(invalid("input_per_image must be nonnegative"));
+        }
+        match (self.targets.as_slice(), &pricing.output_per_image) {
+            ([target], ImageOutputRates::ByTier(rates)) if target.provider == "alibaba" => {
+                if rates.is_empty() || rates.values().any(|r| r.is_sign_negative()) {
+                    return Err(invalid(
+                        "Alibaba needs nonempty output tiers with nonnegative prices",
+                    ));
+                }
+            }
+            ([target], ImageOutputRates::ByPixels(rates)) if target.provider == "volcengine" => {
+                if rates.is_empty()
+                    || rates
+                        .iter()
+                        .any(|r| r.up_to_pixels == 0 || r.price.is_sign_negative())
+                    || !rates
+                        .windows(2)
+                        .all(|w| w[0].up_to_pixels < w[1].up_to_pixels)
+                {
+                    return Err(invalid(
+                        "Ark needs increasing positive pixel limits and nonnegative prices",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "use named tiers for Alibaba, pixel tiers for Volcengine, and upstream cost for OpenRouter",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[serde_with::skip_serializing_none]

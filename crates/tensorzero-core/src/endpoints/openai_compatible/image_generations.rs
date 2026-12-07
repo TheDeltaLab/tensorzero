@@ -4,33 +4,41 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tensorzero_types::Currency;
 use tensorzero_types::cost::{ImageOutputRates, ImagePricing};
+use uuid::Uuid;
 
+use super::infer::error_response;
+use super::join_path;
 use super::synapse::{SynapseRequestContext, overlay_compat_headers, run_with_request_timeout};
 use super::{OpenAICompatibleError, OpenAIStructuredJson};
 use crate::endpoints::standalone_inference::{
     IMAGE_GENERATION_ENDPOINT, StandaloneInferenceRecord, StandaloneInput,
-    maybe_write_standalone_inference, usage_from_json,
+    maybe_write_standalone_inference, overlay_standalone_usage,
 };
+use crate::endpoints::validate_tags;
 use crate::error::{Error, ErrorDetails};
 use crate::inference::types::{ApiType, Latency, Usage};
 use crate::model::{
     ALIBABA_DEFAULT_API_ROOT, VOLCENGINE_DEFAULT_API_ROOT, openai_compatible_shorthand_api_base,
 };
-use crate::utils::gateway::AppState;
+use crate::utils::gateway::{AppState, AppStateData};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct ImageGenerationParams {
     model: String,
     prompt: String,
     #[serde(default, skip_serializing)]
-    stream: bool,
+    stream: Option<bool>,
+    #[serde(default, rename = "tensorzero::tags", skip_serializing)]
+    tags: HashMap<String, String>,
+    #[serde(rename = "tensorzero::episode_id", skip_serializing)]
+    episode_id: Option<Uuid>,
     #[serde(flatten)]
     options: Map<String, Value>,
 }
@@ -45,23 +53,62 @@ struct ImageGenerationResponse {
 pub(super) async fn image_generations_handler(
     State(state): AppState,
     headers: HeaderMap,
-    OpenAIStructuredJson(mut params): OpenAIStructuredJson<ImageGenerationParams>,
-) -> Result<Response, OpenAICompatibleError> {
-    let mut context = SynapseRequestContext::try_from_headers(&headers)?;
-    if params.stream {
+    params: Result<OpenAIStructuredJson<ImageGenerationParams>, OpenAICompatibleError>,
+) -> Response {
+    let mut context = match SynapseRequestContext::try_from_headers(&headers) {
+        Ok(context) => context,
+        Err(error) => {
+            return error_response(error, false, &SynapseRequestContext::from_headers(&headers));
+        }
+    };
+    let result = match params {
+        Ok(OpenAIStructuredJson(params)) => {
+            generate_images(state, &headers, &mut context, params).await
+        }
+        Err(error) => Err(error.0),
+    };
+    match result {
+        Ok(mut response) => {
+            context.apply_to_response(&mut response);
+            response
+        }
+        Err(error) => error_response(error, false, &context),
+    }
+}
+
+async fn generate_images(
+    state: AppStateData,
+    headers: &HeaderMap,
+    context: &mut SynapseRequestContext,
+    mut params: ImageGenerationParams,
+) -> Result<Response, Error> {
+    if params.stream == Some(true) {
         return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
             message: "Streaming image generation is not supported".into(),
-        })
-        .into());
+        }));
     }
-    let mut tags = HashMap::new();
-    let mut episode_id = None;
-    overlay_compat_headers(&headers, &mut episode_id, &mut tags)?;
+    if let Some(field) = params
+        .options
+        .keys()
+        .find(|key| key.starts_with("tensorzero::"))
+    {
+        return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+            message: format!("Unsupported image generation field `{field}`"),
+        }));
+    }
+    overlay_compat_headers(headers, &mut params.episode_id, &mut params.tags)?;
+    validate_tags(&params.tags, false)?;
+    let requested = params.model.trim();
+    let (provider_prefix, alias_name) = requested
+        .split_once("::")
+        .map_or((None, requested), |(provider, alias)| {
+            (Some(provider), alias)
+        });
     let (target, pricing) = state
         .config
         .models
         .model_aliases
-        .resolve(&params.model, Some(IMAGE_GENERATION_ENDPOINT))
+        .resolve(alias_name, Some(IMAGE_GENERATION_ENDPOINT))
         .filter(|alias| alias.task.as_deref() == Some(IMAGE_GENERATION_ENDPOINT))
         .and_then(|alias| {
             alias
@@ -74,21 +121,20 @@ pub(super) async fn image_generations_handler(
                 message: format!("Unknown image generation model `{}`", params.model),
             })
         })?;
-    if context
-        .provider
-        .as_deref()
-        .is_some_and(|p| p != target.provider_type.as_ref())
+    if [provider_prefix, context.provider.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|p| p != target.provider_type.as_ref())
     {
         return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
             message: format!(
                 "Image generation model `{}` is configured for {}",
                 params.model, target.provider_type
             ),
-        })
-        .into());
+        }));
     }
 
-    let variant_name = std::mem::replace(&mut params.model, target.model_name.to_string());
+    params.model = target.model_name.to_string();
     let provider = target.provider_type.clone();
     context.served_by = Some(format!("{provider}/{}", params.model));
     let (base, path, key_env) = match provider.as_ref() {
@@ -122,8 +168,7 @@ pub(super) async fn image_generations_handler(
         other => {
             return Err(Error::new(ErrorDetails::Config {
                 message: format!("Unsupported image generation provider `{other}`"),
-            })
-            .into());
+            }));
         }
     };
     let key = std::env::var(key_env).map_err(|_| {
@@ -133,33 +178,64 @@ pub(super) async fn image_generations_handler(
         })
     })?;
     let start = Instant::now();
-    let result: ImageGenerationResponse =
-        run_with_request_timeout(context.request_timeout, async {
-            Ok(state
-                .http_client
-                .post(format!("{base}/{path}"))
-                .bearer_auth(key)
-                .json(&params)
-                .send_and_parse_json(&provider, ApiType::Other)
-                .await?)
+    let upstream_error = |message: String| {
+        Error::new(ErrorDetails::InferenceServer {
+            message,
+            provider_type: provider.to_string(),
+            api_type: ApiType::Other,
+            raw_request: None,
+            raw_response: None,
         })
-        .await?;
+    };
+    let (status, bytes) = run_with_request_timeout(context.request_timeout, async {
+        let response = state
+            .http_client
+            .post(join_path(&base, path)?)
+            .bearer_auth(key)
+            .json(&params)
+            .send()
+            .await
+            .map_err(|e| upstream_error(e.without_url().to_string()))?;
+        Ok((
+            response.status(),
+            response
+                .bytes()
+                .await
+                .map_err(|e| upstream_error(e.without_url().to_string()))?,
+        ))
+    })
+    .await?;
+    if !status.is_success() {
+        return Ok((status, Json(provider_error_body(&provider, status, &bytes))).into_response());
+    }
+    let mut result: ImageGenerationResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| upstream_error(format!("Invalid image generation response: {e}")))?;
     let latency = Latency::NonStreaming {
         response_time: start.elapsed(),
     };
     // Keep image bytes and signed URLs in the client response only.
-    let mut summary = json!({"kind": IMAGE_GENERATION_ENDPOINT, "count": result.data.len(), "usage": result.metadata.get("usage")});
+    let successful = result.data.iter().filter(|item| item["error"].is_null());
+    let mut summary = json!({"kind": IMAGE_GENERATION_ENDPOINT, "count": successful.clone().count(), "usage": result.metadata.get("usage")});
     if provider.as_ref() == "volcengine" {
         summary["output_sizes"] = json!(
-            result
-                .data
-                .iter()
-                .filter(|item| item["error"].is_null())
+            successful
                 .map(|item| item["size"].as_str())
                 .collect::<Vec<_>>()
         );
     }
-    let usage = image_usage(&provider, &summary, pricing);
+    let has_input_image = params.options.get("image").is_some_and(|v| !v.is_null());
+    let usage = image_usage(&provider, &summary, pricing, has_input_image);
+    if pricing.is_some() && usage.cost.is_none() {
+        tracing::warn!(
+            %provider, model = %params.model,
+            tier = ?summary.pointer("/usage/output_image_type").and_then(|v| v.as_str()),
+            input_images = ?summary.pointer("/usage/input_images").or_else(|| summary.pointer("/usage/input_image_count")).and_then(|v| v.as_u64()),
+            output_images = ?summary.pointer("/usage/generated_images").or_else(|| summary.pointer("/usage/output_image_count")).and_then(|v| v.as_u64()),
+            output_sizes = ?summary.get("output_sizes"),
+            "Incomplete image metering data for configured pricing"
+        );
+    }
+    overlay_standalone_usage(&mut result.metadata, &usage);
     let raw_request = json!({"model": params.model, "prompt": params.prompt}).to_string();
     maybe_write_standalone_inference(
         state.config,
@@ -169,7 +245,7 @@ pub(super) async fn image_generations_handler(
         false,
         StandaloneInferenceRecord {
             endpoint: IMAGE_GENERATION_ENDPOINT,
-            variant_name,
+            variant_name: format!("{provider}::{}", params.model),
             model_name: params.model,
             model_provider_name: provider.to_string(),
             provider_type: provider.to_string(),
@@ -182,19 +258,44 @@ pub(super) async fn image_generations_handler(
             usage,
             latency,
             cached: false,
-            extra_internal_tags: context.observability_tags(&headers),
-            tags,
-            episode_id,
+            extra_internal_tags: context.observability_tags(headers),
+            tags: params.tags,
+            episode_id: params.episode_id,
         },
     )
     .await;
-    let mut response = Json(result).into_response();
-    context.apply_to_response(&mut response);
-    Ok(response)
+    Ok(Json(result).into_response())
 }
 
-fn configured_image_cost(pricing: &ImagePricing, body: &Value) -> Option<Decimal> {
+/// Forward the public error fields, including DashScope's top-level error format.
+fn provider_error_body(provider: &str, status: StatusCode, bytes: &[u8]) -> Value {
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    let fields = body.get("error").unwrap_or(&body);
+    let Some(message) = fields["message"]
+        .as_str()
+        .or_else(|| body.get("error").and_then(Value::as_str))
+    else {
+        return json!({"error":{"message": format!("{provider} returned HTTP {}", status.as_u16())}});
+    };
+    let mut error = json!({"message":message});
+    for key in ["code", "type", "param"] {
+        if let Some(value) = fields.get(key) {
+            error[key] = value.clone();
+        }
+    }
+    json!({"error":error})
+}
+
+fn configured_image_cost(
+    pricing: &ImagePricing,
+    body: &Value,
+    has_input_image: bool,
+) -> Option<Decimal> {
     let billed = &body["usage"];
+    let input_count = |field: &str| match &billed[field] {
+        Value::Null if !has_input_image => Some(0),
+        count => count.as_u64(),
+    };
     let (input_count, output_cost) = match &pricing.output_per_image {
         ImageOutputRates::ByTier(rates) => {
             let count = billed["output_image_count"].as_u64()?;
@@ -205,7 +306,7 @@ fn configured_image_cost(pricing: &ImagePricing, body: &Value) -> Option<Decimal
                     .get(billed["output_image_type"].as_str()?)?
                     .checked_mul(count.into())?
             };
-            (billed["input_image_count"].as_u64()?, cost)
+            (input_count("input_image_count")?, cost)
         }
         ImageOutputRates::ByPixels(rates) => {
             let sizes = body["output_sizes"].as_array()?;
@@ -221,7 +322,7 @@ fn configured_image_cost(pricing: &ImagePricing, body: &Value) -> Option<Decimal
                     .min_by_key(|tier| tier.up_to_pixels)?;
                 sum.checked_add(tier.price)
             })?;
-            (billed["input_images"].as_u64()?, cost)
+            (input_count("input_images")?, cost)
         }
     };
     pricing
@@ -230,37 +331,33 @@ fn configured_image_cost(pricing: &ImagePricing, body: &Value) -> Option<Decimal
         .checked_add(output_cost)
 }
 
-fn image_usage(provider: &str, body: &Value, pricing: Option<&ImagePricing>) -> Usage {
-    if provider == "openrouter" {
-        let mut usage = usage_from_json(body);
-        usage.cost = body
-            .pointer("/usage/cost")
-            .and_then(|value| serde_json::from_value(value.clone()).ok());
-        usage.currency = usage.cost.map(|_| Currency::USD);
-        return usage;
-    }
-    // Ark reports output_tokens and total_tokens with the same value. Qwen
-    // reports image counts and resolution tiers, which remain in the raw usage.
+fn image_usage(
+    provider: &str,
+    body: &Value,
+    pricing: Option<&ImagePricing>,
+    has_input_image: bool,
+) -> Usage {
     let tokens = |name: &str| {
         body["usage"][name]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
     };
-    let cost = pricing.and_then(|pricing| {
-        let cost = configured_image_cost(pricing, body);
-        if cost.is_none() {
-            tracing::warn!(
-                provider,
-                "Incomplete image metering data for configured pricing"
-            );
-        }
-        cost
-    });
+    let (cost, currency) = if provider == "openrouter" {
+        let cost = body
+            .pointer("/usage/cost")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        (cost, Some(Currency::USD))
+    } else {
+        (
+            pricing.and_then(|p| configured_image_cost(p, body, has_input_image)),
+            pricing.map(|p| p.currency),
+        )
+    };
     Usage {
         cost,
-        currency: pricing.filter(|_| cost.is_some()).map(|p| p.currency),
-        input_tokens: tokens("input_tokens"),
-        output_tokens: tokens("output_tokens"),
+        currency: currency.filter(|_| cost.is_some()),
+        input_tokens: tokens("input_tokens").or_else(|| tokens("prompt_tokens")),
+        output_tokens: tokens("output_tokens").or_else(|| tokens("completion_tokens")),
         ..Usage::default()
     }
 }
@@ -281,6 +378,7 @@ mod tests {
                 "openrouter",
                 &json!({"usage":{"prompt_tokens":17,"completion_tokens":664,"cost":value}}),
                 None,
+                false,
             );
             expect_eq!(usage.cost, cost);
             expect_eq!(usage.currency, cost.map(|_| Currency::USD));
@@ -297,11 +395,14 @@ mod tests {
         }))
         .expect("valid Qwen rates");
         let mut body = json!({"usage":{"input_image_count":1,"output_image_count":2,"output_image_type":"qima_output_2k"}});
-        let usage = image_usage("alibaba", &body, Some(&pricing));
+        let usage = image_usage("alibaba", &body, Some(&pricing), false);
         expect_eq!(usage.cost, Some(Decimal::new(140272, 6)));
         expect_eq!(usage.currency, Some(Currency::USD));
         body["usage"]["output_image_type"] = Value::Null;
-        expect_eq!(image_usage("alibaba", &body, Some(&pricing)).cost, None);
+        expect_eq!(
+            image_usage("alibaba", &body, Some(&pricing), false).cost,
+            None
+        );
     }
 
     #[gtest]
@@ -312,11 +413,90 @@ mod tests {
         })).expect("valid Ark rates");
         let mut body = json!({"usage":{"input_images":2,"generated_images":3},
             "output_sizes":["1800x1450","2048x2048","2880x2880"]});
-        let usage = image_usage("volcengine", &body, Some(&pricing));
+        let usage = image_usage("volcengine", &body, Some(&pricing), false);
         expect_eq!(usage.cost, Some(Decimal::new(98, 2)));
         expect_eq!(usage.currency, Some(Currency::CNY));
         body["output_sizes"][2] = Value::Null;
-        expect_eq!(image_usage("volcengine", &body, Some(&pricing)).cost, None);
+        expect_eq!(
+            image_usage("volcengine", &body, Some(&pricing), false).cost,
+            None
+        );
+    }
+
+    #[gtest]
+    fn absent_input_meter_is_zero_only_for_text_to_image() {
+        for (provider, mut body, output_rates, input_field) in [
+            (
+                "alibaba",
+                json!({"usage":{"output_image_count":1,"output_image_type":"qima_output_1k"}}),
+                json!({"qima_output_1k":"0.18"}),
+                "input_image_count",
+            ),
+            (
+                "volcengine",
+                json!({"usage":{"generated_images":1},"output_sizes":["1024x1024"]}),
+                json!([{"up_to_pixels":2610000,"price":"0.18"}]),
+                "input_images",
+            ),
+        ] {
+            let pricing = serde_json::from_value(
+                json!({"currency":"CNY","input_per_image":"0.02","output_per_image":output_rates}),
+            )
+            .expect("valid prices");
+            for field in [None, Some(Value::Null), Some(json!("invalid"))] {
+                if let Some(value) = field {
+                    body["usage"][input_field] = value;
+                }
+                let cost = image_usage(provider, &body, Some(&pricing), false).cost;
+                expect_eq!(
+                    cost,
+                    body["usage"][input_field]
+                        .is_null()
+                        .then_some(Decimal::new(18, 2))
+                );
+                expect_eq!(
+                    image_usage(provider, &body, Some(&pricing), true).cost,
+                    None
+                );
+            }
+        }
+    }
+
+    #[gtest]
+    fn public_provider_errors_keep_the_reason_and_drop_unrelated_fields() {
+        let expected =
+            json!({"error":{"code":"InvalidSize","message":"Unsupported image dimensions"}});
+        for body in [
+            json!({"error":{"code":"InvalidSize","message":"Unsupported image dimensions","metadata":{"attempt":2}}}),
+            json!({"code":"InvalidSize","message":"Unsupported image dimensions","request_id":"upstream"}),
+        ] {
+            expect_eq!(
+                provider_error_body(
+                    "alibaba",
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::to_vec(&body).expect("error JSON")
+                ),
+                expected
+            );
+        }
+        expect_eq!(
+            provider_error_body("alibaba", StatusCode::BAD_GATEWAY, b"internal proxy detail"),
+            json!({"error":{"message":"alibaba returned HTTP 502"}})
+        );
+    }
+
+    #[gtest]
+    fn image_usage_accepts_both_token_conventions() {
+        for provider in ["openrouter", "alibaba", "volcengine"] {
+            for metering in [
+                json!({"input_tokens":10,"output_tokens":30,"total_tokens":40}),
+                json!({"prompt_tokens":10,"completion_tokens":30,"total_tokens":40}),
+            ] {
+                let usage = image_usage(provider, &json!({"usage":metering}), None, false);
+                expect_eq!(usage.input_tokens, Some(10));
+                expect_eq!(usage.output_tokens, Some(30));
+            }
+        }
     }
 
     #[gtest]
@@ -325,6 +505,7 @@ mod tests {
             "volcengine",
             &json!({"usage":{"output_tokens":16384,"total_tokens":16384,"generated_images":1}}),
             None,
+            false,
         );
         expect_eq!(ark.input_tokens, None);
         expect_eq!(ark.output_tokens, Some(16384));
@@ -333,6 +514,7 @@ mod tests {
             "alibaba",
             &json!({"usage":{"input_image_count":0,"output_image_count":1}}),
             None,
+            false,
         );
         expect_eq!(qwen.input_tokens, None);
         expect_eq!(qwen.output_tokens, None);

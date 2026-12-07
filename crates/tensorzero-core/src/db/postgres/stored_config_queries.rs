@@ -17,10 +17,7 @@ use tensorzero_stored_config::{
 use uuid::Uuid;
 
 use crate::config::rehydrate::{FileMap, rehydrate_function, rehydrate_tool};
-use crate::config::{
-    ConfigLoadingError, UninitializedConfig, UninitializedModelAlias,
-    UninitializedModelAliasTarget, validate_user_config_names,
-};
+use crate::config::{ConfigLoadingError, UninitializedConfig, validate_user_config_names};
 use crate::error::{Error, ErrorDetails};
 
 #[derive(Clone, Debug, FromRow)]
@@ -645,21 +642,7 @@ async fn rehydrate_loaded_config_rows(
                 })
             })
         },
-        |stored: StoredModelAlias| {
-            Ok::<_, Error>(UninitializedModelAlias {
-                task: stored.task,
-                min_tokens_per_sec: stored.min_tokens_per_sec,
-                image_pricing: stored.image_pricing,
-                targets: stored
-                    .targets
-                    .into_iter()
-                    .map(|t| UninitializedModelAliasTarget {
-                        provider: t.provider,
-                        model: t.model,
-                    })
-                    .collect(),
-            })
-        },
+        |stored: StoredModelAlias| Ok::<_, Error>(stored.into()),
     );
     let model_aliases = Some(model_aliases_map);
     loading_errors.extend(model_alias_errors);

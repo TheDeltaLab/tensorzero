@@ -6,7 +6,7 @@ import {
   CircleSmallFill,
   QuestionMark,
 } from "~/components/icons/Icons";
-import { Binary, ListOrdered } from "lucide-react";
+import { Binary, Image as ImageIcon, ListOrdered } from "lucide-react";
 import type { ReactNode } from "react";
 
 export type IconConfig = {
@@ -46,6 +46,12 @@ export function getFunctionTypeIcon(functionType: string): IconConfig {
         icon: <ListOrdered className="text-fg-type-rerank h-4 w-4" />,
         iconBg: "bg-bg-type-rerank",
         label: "Function type: Rerank",
+      };
+    case "image_generation":
+      return {
+        icon: <ImageIcon className="text-fg-type-chat h-4 w-4" />,
+        iconBg: "bg-bg-type-chat",
+        label: "Function type: Image generation",
       };
     case "systemone":
       return {

@@ -12,6 +12,53 @@ use crate::{
     variant::JsonMode,
 };
 
+#[googletest::gtest]
+fn rejects_image_prices_which_cannot_bill_the_target() {
+    for (task, provider, rates, input) in [
+        ("chat", "alibaba", r#"{qima_output_1k = "0.18"}"#, "0.02"),
+        (
+            "image_generation",
+            "openrouter",
+            r#"{qima_output_1k = "0.18"}"#,
+            "0.02",
+        ),
+        (
+            "image_generation",
+            "volcengine",
+            r#"{qima_output_1k = "0.18"}"#,
+            "0.02",
+        ),
+        ("image_generation", "alibaba", "[]", "0.02"),
+        ("image_generation", "alibaba", "{}", "0.02"),
+        (
+            "image_generation",
+            "alibaba",
+            r#"{qima_output_1k = "-0.18"}"#,
+            "0.02",
+        ),
+        (
+            "image_generation",
+            "alibaba",
+            r#"{qima_output_1k = "0.18"}"#,
+            "-0.02",
+        ),
+        ("image_generation", "volcengine", "[]", "0.05"),
+    ] {
+        let config = format!(
+            r#"
+                task = "{task}"
+                targets = [{{provider = "{provider}", model = "test"}}]
+                [image_pricing]
+                currency = "CNY"
+                input_per_image = "{input}"
+                output_per_image = {rates}
+            "#
+        );
+        let alias: UninitializedModelAlias = toml::from_str(&config).expect("valid TOML");
+        assert!(alias.validate_image_pricing("test").is_err(), "{config}");
+    }
+}
+
 /// Ensure that the sample valid config can be parsed without panicking
 #[tokio::test]
 async fn test_config_from_toml_table_valid() {

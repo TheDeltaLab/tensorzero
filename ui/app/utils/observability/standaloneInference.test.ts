@@ -11,7 +11,7 @@ import {
   SYSTEMONE_FUNCTION,
 } from "~/utils/constants";
 import {
-  embeddingInputTexts,
+  messageTexts,
   formatRelevanceScore,
   inferenceKindFromStored,
   observabilityInferenceKind,
@@ -39,6 +39,23 @@ function chatInference(
 }
 
 describe("observabilityInferenceKind", () => {
+  test("renders image generation summaries from stored inference rows", () => {
+    const inference = chatInference({
+      function_name: "tensorzero::image_generation",
+      output: [
+        {
+          type: "text",
+          text: JSON.stringify({ count: 1, output_sizes: ["2048x2048"] }),
+        },
+      ],
+    });
+    const kind = inferenceKindFromStored(inference);
+    expect(kind).toBe("image_generation");
+    expect(parseStandaloneOutput(inference, kind)?.summary).toBe(
+      "1 image generated · 2048x2048",
+    );
+  });
+
   test("uses endpoint tag for already-written default-function rows", () => {
     expect(
       observabilityInferenceKind({
@@ -144,7 +161,7 @@ describe("input views", () => {
         { role: "user", content: [{ type: "text", text: "world" }] },
       ],
     };
-    expect(embeddingInputTexts(input)).toEqual(["hello", "world"]);
+    expect(messageTexts(input)).toEqual(["hello", "world"]);
   });
 
   test("reads rerank query from system and documents from messages", () => {

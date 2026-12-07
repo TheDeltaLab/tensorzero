@@ -12,7 +12,7 @@ import {
   TableEmptyState,
 } from "~/components/ui/table";
 import {
-  embeddingInputTexts,
+  messageTexts,
   formatRelevanceScore,
   parseStandaloneOutput,
   rerankInputView,
@@ -61,8 +61,15 @@ export function StandaloneInputElement({
   kind: ObservabilityInferenceKind;
   input?: InferenceInput;
 }) {
+  if (kind === "image_generation") {
+    return (
+      <Panel testId="image-generation-input">
+        <LabeledText label="Prompt" text={messageTexts(input).join("\n")} />
+      </Panel>
+    );
+  }
   if (kind === "embedding") {
-    const texts = embeddingInputTexts(input);
+    const texts = messageTexts(input);
     if (texts.length === 0) {
       return (
         <Panel testId="embedding-input">
@@ -117,6 +124,13 @@ export function StandaloneOutputElement({
   inference: StoredInference;
 }) {
   const parsed = parseStandaloneOutput(inference, kind);
+  if (kind === "image_generation") {
+    return (
+      <Panel testId="image-generation-output">
+        {parsed?.summary ?? "No image generation output"}
+      </Panel>
+    );
+  }
   if (kind === "embedding") {
     const view =
       parsed?.kind === "embedding"
