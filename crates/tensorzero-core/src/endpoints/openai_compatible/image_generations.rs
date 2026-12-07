@@ -18,7 +18,9 @@ use crate::endpoints::standalone_inference::{
 };
 use crate::error::{Error, ErrorDetails};
 use crate::inference::types::{ApiType, Latency, Usage};
-use crate::model::openai_compatible_shorthand_api_base;
+use crate::model::{
+    ALIBABA_DEFAULT_API_ROOT, VOLCENGINE_DEFAULT_API_ROOT, openai_compatible_shorthand_api_base,
+};
 use crate::utils::gateway::AppState;
 
 #[derive(Deserialize, Serialize)]
@@ -80,16 +82,47 @@ pub(super) async fn image_generations_handler(
     }
 
     let variant_name = std::mem::replace(&mut params.model, target.model_name.to_string());
-    context.served_by = Some(format!("openrouter/{}", params.model));
-    let base = openai_compatible_shorthand_api_base(
-        "OPENROUTER_BASE_URL",
-        "https://openrouter.ai/api",
-        true,
-    )?;
-    let key = std::env::var("OPENROUTER_API_KEY").map_err(|_| {
+    let provider = target.provider_type.clone();
+    context.served_by = Some(format!("{provider}/{}", params.model));
+    let (base, path, key_env) = match provider.as_ref() {
+        "alibaba" => (
+            openai_compatible_shorthand_api_base(
+                "ALIBABA_BASE_URL",
+                ALIBABA_DEFAULT_API_ROOT,
+                true,
+            )?,
+            "images/generations",
+            "ALIBABA_API_KEY",
+        ),
+        "volcengine" => (
+            openai_compatible_shorthand_api_base(
+                "VOLCENGINE_BASE_URL",
+                VOLCENGINE_DEFAULT_API_ROOT,
+                false,
+            )?,
+            "images/generations",
+            "VOLCENGINE_API_KEY",
+        ),
+        "openrouter" => (
+            openai_compatible_shorthand_api_base(
+                "OPENROUTER_BASE_URL",
+                "https://openrouter.ai/api",
+                true,
+            )?,
+            "images",
+            "OPENROUTER_API_KEY",
+        ),
+        other => {
+            return Err(Error::new(ErrorDetails::Config {
+                message: format!("Unsupported image generation provider `{other}`"),
+            })
+            .into());
+        }
+    };
+    let key = std::env::var(key_env).map_err(|_| {
         Error::new(ErrorDetails::ApiKeyMissing {
-            provider_name: "openrouter".into(),
-            message: "OPENROUTER_API_KEY is not set".into(),
+            provider_name: provider.to_string(),
+            message: format!("{key_env} is not set"),
         })
     })?;
     let start = Instant::now();
@@ -97,10 +130,10 @@ pub(super) async fn image_generations_handler(
         run_with_request_timeout(context.request_timeout, async {
             Ok(state
                 .http_client
-                .post(format!("{base}/images"))
+                .post(format!("{base}/{path}"))
                 .bearer_auth(key)
                 .json(&params)
-                .send_and_parse_json("openrouter", ApiType::Other)
+                .send_and_parse_json(&provider, ApiType::Other)
                 .await?)
         })
         .await?;
@@ -120,15 +153,15 @@ pub(super) async fn image_generations_handler(
             endpoint: IMAGE_GENERATION_ENDPOINT,
             variant_name,
             model_name: params.model,
-            model_provider_name: "openrouter".into(),
-            provider_type: "openrouter".into(),
+            model_provider_name: provider.to_string(),
+            provider_type: provider.to_string(),
             input: StandaloneInput::ImageGeneration {
                 prompt: params.prompt,
             },
             output_text: summary.to_string(),
             raw_request,
             raw_response: summary.to_string(),
-            usage: image_usage(&summary),
+            usage: image_usage(&provider, &summary),
             latency,
             cached: false,
             extra_internal_tags: context.observability_tags(&headers),
@@ -142,13 +175,27 @@ pub(super) async fn image_generations_handler(
     Ok(response)
 }
 
-fn image_usage(body: &Value) -> Usage {
-    let mut usage = usage_from_json(body);
-    usage.cost = body
-        .pointer("/usage/cost")
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
-    usage.currency = usage.cost.map(|_| Currency::USD);
-    usage
+fn image_usage(provider: &str, body: &Value) -> Usage {
+    if provider == "openrouter" {
+        let mut usage = usage_from_json(body);
+        usage.cost = body
+            .pointer("/usage/cost")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        usage.currency = usage.cost.map(|_| Currency::USD);
+        return usage;
+    }
+    // Ark reports output_tokens and total_tokens with the same value. Qwen
+    // reports image counts and resolution tiers, which remain in the raw usage.
+    let tokens = |name: &str| {
+        body["usage"][name]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    Usage {
+        input_tokens: tokens("input_tokens"),
+        output_tokens: tokens("output_tokens"),
+        ..Usage::default()
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +212,7 @@ mod tests {
             (Value::Null, None),
         ] {
             let usage = image_usage(
+                "openrouter",
                 &json!({"usage":{"prompt_tokens":17,"completion_tokens":664,"cost":value}}),
             );
             expect_eq!(usage.cost, cost);
@@ -172,5 +220,23 @@ mod tests {
             expect_eq!(usage.input_tokens, Some(17));
             expect_eq!(usage.output_tokens, Some(664));
         }
+    }
+
+    #[gtest]
+    fn ark_counts_output_tokens_once_and_qwen_reports_images() {
+        let ark = image_usage(
+            "volcengine",
+            &json!({"usage":{"output_tokens":16384,"total_tokens":16384,"generated_images":1}}),
+        );
+        expect_eq!(ark.input_tokens, None);
+        expect_eq!(ark.output_tokens, Some(16384));
+        expect_eq!(ark.cost, None);
+        let qwen = image_usage(
+            "alibaba",
+            &json!({"usage":{"input_image_count":0,"output_image_count":1}}),
+        );
+        expect_eq!(qwen.input_tokens, None);
+        expect_eq!(qwen.output_tokens, None);
+        expect_eq!(qwen.cost, None);
     }
 }

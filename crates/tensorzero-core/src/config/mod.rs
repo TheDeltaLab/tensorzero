@@ -1751,11 +1751,11 @@ impl Config {
                     }));
                 }
                 if uninit_alias.task.as_deref() == Some("image_generation")
-                    && !matches!(uninit_alias.targets.as_slice(), [target] if target.provider == "openrouter")
+                    && !matches!(uninit_alias.targets.as_slice(), [target] if matches!(target.provider.as_str(), "openrouter" | "alibaba" | "volcengine"))
                 {
                     return Err(Error::new(ErrorDetails::Config {
                         message: format!(
-                            "Image generation alias '{name}' requires one OpenRouter target"
+                            "Image generation alias '{name}' requires one target using openrouter, alibaba, or volcengine"
                         ),
                     }));
                 }
