@@ -22,7 +22,6 @@ use crate::error::{Error, ErrorDetails};
 use crate::inference::types::{ApiType, Latency, Usage};
 use crate::model::{
     ALIBABA_DEFAULT_API_ROOT, VOLCENGINE_DEFAULT_API_ROOT, openai_compatible_shorthand_api_base,
-    openai_compatible_shorthand_api_base_from_raw,
 };
 use crate::utils::gateway::AppState;
 
@@ -94,10 +93,9 @@ pub(super) async fn image_generations_handler(
     context.served_by = Some(format!("{provider}/{}", params.model));
     let (base, path, key_env) = match provider.as_ref() {
         "alibaba" => (
-            openai_compatible_shorthand_api_base_from_raw(
-                &std::env::var("ALIBABA_IMAGE_BASE_URL")
-                    .or_else(|_| std::env::var("ALIBABA_BASE_URL"))
-                    .unwrap_or_else(|_| ALIBABA_DEFAULT_API_ROOT.to_owned()),
+            openai_compatible_shorthand_api_base(
+                "ALIBABA_BASE_URL",
+                ALIBABA_DEFAULT_API_ROOT,
                 true,
             )?,
             "images/generations",
