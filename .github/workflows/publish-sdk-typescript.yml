@@ -14,15 +14,12 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish @delta-ai packages to npmjs
+    name: Publish @delta-ai packages to Nexus
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Trusted publisher on npmjs is configured for this repo + this workflow
-    # filename + this environment.
     environment: npm-release
     permissions:
       contents: read
-      id-token: write # OIDC token for npm trusted publishing
     defaults:
       run:
         working-directory: sdk/typescript
@@ -40,14 +37,9 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "22"
-          registry-url: https://registry.npmjs.org
+          registry-url: https://nexus.evaone.com/repository/npm-hosted/
           scope: "@delta-ai"
           package-manager-cache: false
-
-      # npm trusted publishing requires npm CLI >= 11.5.1; Node 22 ships
-      # npm 10, so upgrade explicitly.
-      - name: Upgrade npm CLI
-        run: npm install -g npm@latest
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -57,8 +49,7 @@ jobs:
 
       # `pnpm pack` rewrites the `workspace:*` dependency of
       # @delta-ai/ai-sdk-provider on @delta-ai/tensorzero-sdk into the real
-      # version number; `npm publish` then publishes the tarballs with OIDC
-      # trusted publishing. Publish the SDK first so the provider's dependency
+      # version number; `npm publish` then publishes the tarballs to Nexus. Publish the SDK first so the provider's dependency
       # resolves on the registry.
       - name: Pack packages
         run: |
@@ -66,16 +57,14 @@ jobs:
           pnpm --filter @delta-ai/ai-sdk-provider pack --pack-destination "$RUNNER_TEMP"
           ls -1 "$RUNNER_TEMP"/*.tgz
 
-      # setup-node's registry-url writes an `_authToken` placeholder into
-      # ~/.npmrc; a configured (even empty) token shadows OIDC trusted
-      # publishing, so strip it before publishing.
-      - name: Clear token auth from npmrc
-        run: sed -i '/_authToken/d' ~/.npmrc || true
-
       - name: Publish @delta-ai/tensorzero-sdk
         working-directory: ${{ runner.temp }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NEXUS_NPM_PUBLISH_TOKEN }}
         run: npm publish ./delta-ai-tensorzero-sdk-*.tgz
 
       - name: Publish @delta-ai/ai-sdk-provider
         working-directory: ${{ runner.temp }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NEXUS_NPM_PUBLISH_TOKEN }}
         run: npm publish ./delta-ai-ai-sdk-provider-*.tgz
