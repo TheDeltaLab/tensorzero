@@ -9,6 +9,8 @@ use axum::response::{IntoResponse, Response};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tensorzero_http::{TensorzeroHttpClient, TensorzeroRequestBuilder};
+use tensorzero_providers::providers::gcp_vertex_gemini::PROVIDER_TYPE as VERTEX_GEMINI;
 use tensorzero_types::Currency;
 use tensorzero_types::cost::{ImageOutputRates, ImagePricing};
 use uuid::Uuid;
@@ -23,9 +25,10 @@ use crate::endpoints::standalone_inference::{
 };
 use crate::endpoints::validate_tags;
 use crate::error::{Error, ErrorDetails};
-use crate::inference::types::{ApiType, Latency, Usage};
+use crate::inference::types::{ApiType, Latency, Usage, current_timestamp};
 use crate::model::{
-    ALIBABA_DEFAULT_API_ROOT, VOLCENGINE_DEFAULT_API_ROOT, openai_compatible_shorthand_api_base,
+    ALIBABA_DEFAULT_API_ROOT, ProviderConfig, VOLCENGINE_DEFAULT_API_ROOT,
+    openai_compatible_shorthand_api_base,
 };
 use crate::utils::gateway::{AppState, AppStateData};
 
@@ -137,46 +140,6 @@ async fn generate_images(
     params.model = target.model_name.to_string();
     let provider = target.provider_type.clone();
     context.served_by = Some(format!("{provider}/{}", params.model));
-    let (base, path, key_env) = match provider.as_ref() {
-        "alibaba" => (
-            openai_compatible_shorthand_api_base(
-                "ALIBABA_BASE_URL",
-                ALIBABA_DEFAULT_API_ROOT,
-                true,
-            )?,
-            "images/generations",
-            "ALIBABA_API_KEY",
-        ),
-        "volcengine" => (
-            openai_compatible_shorthand_api_base(
-                "VOLCENGINE_BASE_URL",
-                VOLCENGINE_DEFAULT_API_ROOT,
-                false,
-            )?,
-            "images/generations",
-            "VOLCENGINE_API_KEY",
-        ),
-        "openrouter" => (
-            openai_compatible_shorthand_api_base(
-                "OPENROUTER_BASE_URL",
-                "https://openrouter.ai/api",
-                true,
-            )?,
-            "images",
-            "OPENROUTER_API_KEY",
-        ),
-        other => {
-            return Err(Error::new(ErrorDetails::Config {
-                message: format!("Unsupported image generation provider `{other}`"),
-            }));
-        }
-    };
-    let key = std::env::var(key_env).map_err(|_| {
-        Error::new(ErrorDetails::ApiKeyMissing {
-            provider_name: provider.to_string(),
-            message: format!("{key_env} is not set"),
-        })
-    })?;
     let start = Instant::now();
     let upstream_error = |message: String| {
         Error::new(ErrorDetails::InferenceServer {
@@ -188,11 +151,27 @@ async fn generate_images(
         })
     };
     let (status, bytes) = run_with_request_timeout(context.request_timeout, async {
-        let response = state
-            .http_client
-            .post(join_path(&base, path)?)
-            .bearer_auth(key)
-            .json(&params)
+        let request = if provider.as_ref() == VERTEX_GEMINI {
+            let body = vertex_image_body(&params)?;
+            let model = state.config.get_model(&target.model_name, None).await?;
+            let Some(ProviderConfig::GCPVertexGemini(vertex)) =
+                model.providers.get(&provider).map(|p| &p.config)
+            else {
+                return Err(Error::new(ErrorDetails::Config {
+                    message: format!(
+                        "Missing Vertex Gemini provider for image model `{}`",
+                        params.model
+                    ),
+                }));
+            };
+            vertex
+                .generate_content_request(&state.http_client, &Default::default())
+                .await?
+                .json(&body)
+        } else {
+            openai_image_request(&state.http_client, &provider)?.json(&params)
+        };
+        let response = request
             .send()
             .await
             .map_err(|e| upstream_error(e.without_url().to_string()))?;
@@ -208,8 +187,12 @@ async fn generate_images(
     if !status.is_success() {
         return Ok((status, Json(provider_error_body(&provider, status, &bytes))).into_response());
     }
-    let mut result: ImageGenerationResponse = serde_json::from_slice(&bytes)
-        .map_err(|e| upstream_error(format!("Invalid image generation response: {e}")))?;
+    let mut result = if provider.as_ref() == VERTEX_GEMINI {
+        vertex_image_response(&bytes).map_err(upstream_error)?
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| upstream_error(format!("Invalid image generation response: {e}")))?
+    };
     let latency = Latency::NonStreaming {
         response_time: start.elapsed(),
     };
@@ -265,6 +248,133 @@ async fn generate_images(
     )
     .await;
     Ok(Json(result).into_response())
+}
+
+fn openai_image_request<'a>(
+    http_client: &'a TensorzeroHttpClient,
+    provider: &str,
+) -> Result<TensorzeroRequestBuilder<'a>, Error> {
+    let (base, path, key_env) = match provider {
+        "alibaba" => (
+            openai_compatible_shorthand_api_base(
+                "ALIBABA_BASE_URL",
+                ALIBABA_DEFAULT_API_ROOT,
+                true,
+            )?,
+            "images/generations",
+            "ALIBABA_API_KEY",
+        ),
+        "volcengine" => (
+            openai_compatible_shorthand_api_base(
+                "VOLCENGINE_BASE_URL",
+                VOLCENGINE_DEFAULT_API_ROOT,
+                false,
+            )?,
+            "images/generations",
+            "VOLCENGINE_API_KEY",
+        ),
+        "openrouter" => (
+            openai_compatible_shorthand_api_base(
+                "OPENROUTER_BASE_URL",
+                "https://openrouter.ai/api",
+                true,
+            )?,
+            "images",
+            "OPENROUTER_API_KEY",
+        ),
+        other => {
+            return Err(Error::new(ErrorDetails::Config {
+                message: format!("Unsupported image generation provider `{other}`"),
+            }));
+        }
+    };
+    let key = std::env::var(key_env).map_err(|_| {
+        Error::new(ErrorDetails::ApiKeyMissing {
+            provider_name: provider.to_string(),
+            message: format!("{key_env} is not set"),
+        })
+    })?;
+    Ok(http_client.post(join_path(&base, path)?).bearer_auth(key))
+}
+
+fn vertex_image_body(params: &ImageGenerationParams) -> Result<Value, Error> {
+    let mut image_config = json!({});
+    for (field, value) in &params.options {
+        match (field.as_str(), value.as_str()) {
+            ("n", _) if value.as_u64() == Some(1) => {}
+            ("response_format", Some("b64_json")) | ("size", Some("auto")) => {}
+            ("size", Some(size)) => image_config["imageSize"] = json!(size),
+            ("output_format", Some(format @ ("png" | "jpeg"))) => {
+                image_config["imageOutputOptions"] = json!({"mimeType": format!("image/{format}")});
+            }
+            _ => {
+                return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+                    message: format!(
+                        "Unsupported Vertex image generation option `{field}` or value"
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "contents": [{"role": "user", "parts": [{"text": params.prompt}]}],
+        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}
+    }))
+}
+
+fn vertex_image_response(bytes: &[u8]) -> Result<ImageGenerationResponse, String> {
+    let mut body: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid Vertex image generation response: {e}"))?;
+    let mut data = Vec::new();
+    for candidate in body
+        .get_mut("candidates")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for part in candidate
+            .pointer_mut("/content/parts")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if part["thought"] != true
+                && part["inlineData"]["mimeType"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with("image/"))
+                && part["inlineData"]["data"]
+                    .as_str()
+                    .is_some_and(|data| !data.is_empty())
+            {
+                data.push(json!({"b64_json": part["inlineData"]["data"].take()}));
+            }
+        }
+    }
+    if data.is_empty() {
+        let reason = body
+            .pointer("/promptFeedback/blockReason")
+            .or_else(|| body.pointer("/candidates/0/finishReason"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown finish reason");
+        return Err(format!("Vertex returned no image ({reason})"));
+    }
+    let mut metadata = Map::new();
+    metadata.insert("created".into(), json!(current_timestamp()));
+    if let Some(usage) = body["usageMetadata"].as_object() {
+        let input = usage.get("promptTokenCount").and_then(Value::as_u64);
+        let total = usage.get("totalTokenCount").and_then(Value::as_u64);
+        let output = total.zip(input).and_then(|(t, i)| t.checked_sub(i));
+        metadata.insert(
+            "usage".into(),
+            json!({
+                "input_tokens": input,
+                "output_tokens": output,
+                "total_tokens": total,
+                "vertex": usage,
+            }),
+        );
+    }
+    Ok(ImageGenerationResponse { data, metadata })
 }
 
 /// Forward the public error fields, including DashScope's top-level error format.
@@ -366,6 +476,27 @@ fn image_usage(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    #[gtest]
+    fn vertex_returns_only_final_images_and_counts_thinking_tokens() {
+        let response = vertex_image_response(
+            br#"{
+            "candidates": [{"content": {"parts": [
+                {"thought": true, "inlineData":{"mimeType":"image/jpeg","data":"preview"}},
+                {"text":"done"}, {"inlineData":{"mimeType":"image/png","data":"final"}}
+            ]}}],
+            "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":1120,
+                "thoughtsTokenCount":1190,"totalTokenCount":2322}
+        }"#,
+        )
+        .expect("Vertex should return the final image");
+        expect_eq!(response.data, vec![json!({"b64_json": "final"})]);
+        expect_eq!(response.metadata["usage"]["input_tokens"], 12);
+        expect_eq!(response.metadata["usage"]["output_tokens"], 2310);
+        expect_true!(
+            vertex_image_response(br#"{"promptFeedback":{"blockReason":"SAFETY"}}"#).is_err()
+        );
+    }
 
     #[gtest]
     fn uses_reported_cost_including_zero_without_estimating_from_tokens() {
