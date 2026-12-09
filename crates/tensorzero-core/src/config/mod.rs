@@ -32,7 +32,7 @@ use tensorzero_stored_config::{
     StoredFileRef, StoredMetricConfig, StoredMetricLevel, StoredMetricOptimize, StoredMetricType,
     StoredNonStreamingTimeouts, StoredStreamingTimeouts, StoredTimeoutsConfig, StoredToolConfig,
 };
-use tensorzero_types::cost::{ImageOutputRates, ImagePricing};
+use tensorzero_types::cost::{ImageOutputRates, ImagePricing, ImageRates};
 use tracing::Span;
 use tracing::instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -1752,11 +1752,11 @@ impl Config {
                     }));
                 }
                 if uninit_alias.task.as_deref() == Some("image_generation")
-                    && !matches!(uninit_alias.targets.as_slice(), [target] if matches!(target.provider.as_str(), "openrouter" | "alibaba" | "volcengine"))
+                    && !matches!(uninit_alias.targets.as_slice(), [target] if matches!(target.provider.as_str(), "openrouter" | "alibaba" | "volcengine" | "gcp_vertex_gemini"))
                 {
                     return Err(Error::new(ErrorDetails::Config {
                         message: format!(
-                            "Image generation alias '{name}' requires one target using openrouter, alibaba, or volcengine"
+                            "Image generation alias '{name}' requires one target using openrouter, alibaba, volcengine, or gcp_vertex_gemini"
                         ),
                     }));
                 }
@@ -2177,10 +2177,36 @@ impl UninitializedModelAlias {
         if self.task.as_deref() != Some("image_generation") {
             return Err(invalid("pricing requires an image_generation alias"));
         }
-        if pricing.input_per_image.is_sign_negative() {
+        let (input_per_image, output_per_image) = match &pricing.rates {
+            ImageRates::PerToken {
+                per_million_tokens: rates,
+            } => {
+                if !matches!(self.targets.as_slice(), [target] if target.provider == "gcp_vertex_gemini")
+                {
+                    return Err(invalid("token pricing requires a Vertex Gemini target"));
+                }
+                if [
+                    rates.input,
+                    rates.cached_input,
+                    rates.text_output,
+                    rates.image_output,
+                ]
+                .iter()
+                .any(|rate| rate.is_sign_negative())
+                {
+                    return Err(invalid("token prices must be nonnegative"));
+                }
+                return Ok(());
+            }
+            ImageRates::PerImage {
+                input_per_image,
+                output_per_image,
+            } => (input_per_image, output_per_image),
+        };
+        if input_per_image.is_sign_negative() {
             return Err(invalid("input_per_image must be nonnegative"));
         }
-        match (self.targets.as_slice(), &pricing.output_per_image) {
+        match (self.targets.as_slice(), output_per_image) {
             ([target], ImageOutputRates::ByTier(rates)) if target.provider == "alibaba" => {
                 if rates.is_empty() || rates.values().any(|r| r.is_sign_negative()) {
                     return Err(invalid(
@@ -2204,7 +2230,7 @@ impl UninitializedModelAlias {
             }
             _ => {
                 return Err(invalid(
-                    "use named tiers for Alibaba, pixel tiers for Volcengine, and upstream cost for OpenRouter",
+                    "use named tiers for Alibaba, pixel tiers for Volcengine, token pricing for Vertex Gemini, and upstream cost for OpenRouter",
                 ));
             }
         }

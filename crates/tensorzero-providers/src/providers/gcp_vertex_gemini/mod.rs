@@ -33,7 +33,7 @@ use tensorzero_error::{
     DisplayOrDebugGateway, Error, ErrorDetails, IMPOSSIBLE_ERROR_MESSAGE,
     warn_discarded_unknown_chunk,
 };
-use tensorzero_http::{TensorZeroEventSource, TensorzeroHttpClient};
+use tensorzero_http::{TensorZeroEventSource, TensorzeroHttpClient, TensorzeroRequestBuilder};
 use tensorzero_inference_types::LazyFileExt;
 use tensorzero_inference_types::credentials::Credential;
 use tensorzero_inference_types::credentials::ProviderType;
@@ -656,6 +656,20 @@ impl GCPVertexGeminiProvider {
         })
     }
 
+    pub async fn generate_content_request<'a>(
+        &self,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &InferenceCredentials,
+    ) -> Result<TensorzeroRequestBuilder<'a>, Error> {
+        let headers = self
+            .credentials
+            .get_auth_headers(&self.audience, dynamic_api_keys)
+            .await
+            .map_err(|e| e.log())?;
+        tracing::info!("Making request with URL: {}", self.request_url);
+        Ok(http_client.post(&self.request_url).headers(headers))
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.model_id.as_deref()
     }
@@ -1141,14 +1155,10 @@ impl InferenceProvider for GCPVertexGeminiProvider {
                 ),
             })
         })?;
-        let auth_headers = self
-            .credentials
-            .get_auth_headers(&self.audience, dynamic_api_keys)
-            .await
-            .map_err(|e| e.log())?;
-        tracing::info!("Making request with URL: {}", self.request_url);
+        let builder = self
+            .generate_content_request(http_client, dynamic_api_keys)
+            .await?;
         let start_time = Instant::now();
-        let builder = http_client.post(&self.request_url).headers(auth_headers);
         let (res, raw_request) = inject_extra_request_data_and_send(
             PROVIDER_TYPE,
             ApiType::ChatCompletions,

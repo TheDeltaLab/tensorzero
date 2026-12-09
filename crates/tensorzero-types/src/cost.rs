@@ -2,12 +2,32 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// Per-image prices for a single provider, model and billing region.
+/// Image generation prices for a single provider, model and billing region.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ImagePricing {
     pub currency: Currency,
-    pub input_per_image: Decimal,
-    pub output_per_image: ImageOutputRates,
+    #[serde(flatten)]
+    pub rates: ImageRates,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ImageRates {
+    PerImage {
+        input_per_image: Decimal,
+        output_per_image: ImageOutputRates,
+    },
+    PerToken {
+        per_million_tokens: ImageTokenRates,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ImageTokenRates {
+    pub input: Decimal,
+    pub cached_input: Decimal,
+    pub text_output: Decimal,
+    pub image_output: Decimal,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
