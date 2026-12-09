@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use tensorzero_http::{TensorzeroHttpClient, TensorzeroRequestBuilder};
 use tensorzero_providers::providers::gcp_vertex_gemini::PROVIDER_TYPE as VERTEX_GEMINI;
 use tensorzero_types::Currency;
-use tensorzero_types::cost::{ImageOutputRates, ImagePricing};
+use tensorzero_types::cost::{ImageOutputRates, ImagePricing, ImageRates, ImageTokenRates};
 use uuid::Uuid;
 
 use super::infer::error_response;
@@ -402,11 +402,20 @@ fn configured_image_cost(
     has_input_image: bool,
 ) -> Option<Decimal> {
     let billed = &body["usage"];
+    let (input_per_image, output_per_image) = match &pricing.rates {
+        ImageRates::PerToken { per_million_tokens } => {
+            return vertex_image_cost(&billed["vertex"], per_million_tokens);
+        }
+        ImageRates::PerImage {
+            input_per_image,
+            output_per_image,
+        } => (input_per_image, output_per_image),
+    };
     let input_count = |field: &str| match &billed[field] {
         Value::Null if !has_input_image => Some(0),
         count => count.as_u64(),
     };
-    let (input_count, output_cost) = match &pricing.output_per_image {
+    let (input_count, output_cost) = match output_per_image {
         ImageOutputRates::ByTier(rates) => {
             let count = billed["output_image_count"].as_u64()?;
             let cost = if count == 0 {
@@ -435,10 +444,47 @@ fn configured_image_cost(
             (input_count("input_images")?, cost)
         }
     };
-    pricing
-        .input_per_image
+    input_per_image
         .checked_mul(input_count.into())?
         .checked_add(output_cost)
+}
+
+/// Vertex includes cached tokens in the prompt count and reports thinking separately
+/// from candidate text and image tokens. Use the modality counts at the actual resolution.
+fn vertex_image_cost(usage: &Value, rates: &ImageTokenRates) -> Option<Decimal> {
+    let input = usage["promptTokenCount"].as_u64()?;
+    let cached = usage
+        .get("cachedContentTokenCount")
+        .map_or(Some(0), Value::as_u64)?;
+    let thoughts = usage
+        .get("thoughtsTokenCount")
+        .map_or(Some(0), Value::as_u64)?;
+    let mut text = 0_u64;
+    let mut image = 0_u64;
+    for detail in usage["candidatesTokensDetails"].as_array()? {
+        let count = detail["tokenCount"].as_u64()?;
+        let subtotal = match detail["modality"].as_str()? {
+            "TEXT" => &mut text,
+            "IMAGE" => &mut image,
+            _ => return None,
+        };
+        *subtotal = subtotal.checked_add(count)?;
+    }
+    if image == 0 || text.checked_add(image)? != usage["candidatesTokenCount"].as_u64()? {
+        return None;
+    }
+    let charges = [
+        (input.checked_sub(cached)?, rates.input),
+        (cached, rates.cached_input),
+        (text.checked_add(thoughts)?, rates.text_output),
+        (image, rates.image_output),
+    ];
+    charges
+        .into_iter()
+        .try_fold(Decimal::ZERO, |sum, (count, rate)| {
+            sum.checked_add(rate.checked_mul(count.into())?)
+        })?
+        .checked_div(Decimal::from(1_000_000))
 }
 
 fn image_usage(
@@ -496,6 +542,29 @@ mod tests {
         expect_true!(
             vertex_image_response(br#"{"promptFeedback":{"blockReason":"SAFETY"}}"#).is_err()
         );
+    }
+
+    #[gtest]
+    fn vertex_bills_actual_modalities_and_cached_input() {
+        let pricing = serde_json::from_value(json!({
+            "currency": "USD",
+            "per_million_tokens": {"input": "1.50", "cached_input": "0.15", "text_output": "7.50", "image_output": "30"}
+        })).expect("valid Vertex token pricing");
+        let mut body = json!({"usage":{"vertex":{
+            "promptTokenCount": 23, "candidatesTokenCount": 1120, "thoughtsTokenCount": 956,
+            "candidatesTokensDetails": [{"modality":"IMAGE","tokenCount":1120}]
+        }}});
+        let quote = |body: &Value| image_usage(VERTEX_GEMINI, body, Some(&pricing), false);
+        expect_eq!(quote(&body).cost, Some(Decimal::new(408045, 7)));
+        expect_eq!(quote(&body).currency, Some(Currency::USD));
+        body["usage"]["vertex"]["cachedContentTokenCount"] = json!(10);
+        body["usage"]["vertex"]["candidatesTokenCount"] = json!(1123);
+        body["usage"]["vertex"]["candidatesTokensDetails"] = json!([
+            {"modality":"TEXT","tokenCount":3},{"modality":"IMAGE","tokenCount":1120}
+        ]);
+        expect_eq!(quote(&body).cost, Some(Decimal::new(408135, 7)));
+        body["usage"]["vertex"]["candidatesTokensDetails"] = json!([]);
+        expect_eq!(quote(&body).cost, None);
     }
 
     #[gtest]
