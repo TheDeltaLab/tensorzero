@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::infer::error_response;
 use super::join_path;
 use super::synapse::{SynapseRequestContext, overlay_compat_headers, run_with_request_timeout};
+use super::types::input_files::parse_base64_file_data_url;
 use super::{OpenAICompatibleError, OpenAIStructuredJson};
 use crate::endpoints::standalone_inference::{
     IMAGE_GENERATION_ENDPOINT, StandaloneInferenceRecord, StandaloneInput,
@@ -298,11 +299,6 @@ fn openai_image_request<'a>(
 }
 
 fn vertex_image_body(params: &ImageGenerationParams) -> Result<Value, Error> {
-    let unsupported = |field: &str| {
-        Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
-            message: format!("Unsupported Vertex image generation option `{field}` or value"),
-        })
-    };
     let mut image_config = json!({});
     let mut parts = Vec::new();
     for (field, value) in &params.options {
@@ -313,8 +309,14 @@ fn vertex_image_body(params: &ImageGenerationParams) -> Result<Value, Error> {
             ("output_format", Some(format @ ("png" | "jpeg"))) => {
                 image_config["imageOutputOptions"] = json!({"mimeType": format!("image/{format}")});
             }
-            ("image", _) => parts = vertex_input_images(value).ok_or_else(|| unsupported(field))?,
-            _ => return Err(unsupported(field)),
+            ("image", _) => parts = vertex_input_images(value)?,
+            _ => {
+                return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+                    message: format!(
+                        "Unsupported Vertex image generation option `{field}` or value"
+                    ),
+                }));
+            }
         }
     }
     parts.push(json!({"text": params.prompt}));
@@ -325,21 +327,25 @@ fn vertex_image_body(params: &ImageGenerationParams) -> Result<Value, Error> {
 }
 
 /// The pictures the prompt works from: one `data:image/...;base64,` URL or a list of them.
-fn vertex_input_images(value: &Value) -> Option<Vec<Value>> {
+fn vertex_input_images(value: &Value) -> Result<Vec<Value>, Error> {
     let images = match value {
-        Value::Null => return Some(Vec::new()),
         Value::Array(images) => images.as_slice(),
         image => std::slice::from_ref(image),
+    };
+    let not_an_image = || {
+        Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+            message: "Vertex image generation option `image` must be a `data:image/...;base64,` URL or a list of them".into(),
+        })
     };
     images
         .iter()
         .map(|image| {
-            let (mime, data) = image
-                .as_str()?
-                .strip_prefix("data:")?
-                .split_once(";base64,")?;
-            (mime.starts_with("image/") && !data.is_empty())
-                .then(|| json!({"inlineData": {"mimeType": mime, "data": data}}))
+            let url = image.as_str().ok_or_else(not_an_image)?;
+            let (mime, data) = parse_base64_file_data_url(url)?;
+            if mime.type_() != mime::IMAGE {
+                return Err(not_an_image());
+            }
+            Ok(json!({"inlineData": {"mimeType": mime.to_string(), "data": data}}))
         })
         .collect()
 }
@@ -544,6 +550,7 @@ fn image_usage(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use googletest_matchers::matches_json_literal;
 
     #[gtest]
     fn vertex_returns_only_final_images_and_counts_thinking_tokens() {
@@ -578,22 +585,34 @@ mod tests {
         let text = json!({"text": "make the sweater blue"});
         let first = json!({"inlineData": {"mimeType": "image/jpeg", "data": "Zmlyc3Q="}});
         let second = json!({"inlineData": {"mimeType": "image/png", "data": "c2Vjb25k"}});
-        expect_eq!(
+        expect_that!(
             body(json!("data:image/jpeg;base64,Zmlyc3Q=")).expect("one image is accepted"),
-            json!([first, text])
+            matches_json_literal!([first, text])
         );
-        expect_eq!(
+        expect_that!(
             body(json!([
                 "data:image/jpeg;base64,Zmlyc3Q=",
                 "data:image/png;base64,c2Vjb25k"
             ]))
             .expect("a list of images is accepted"),
-            json!([first, second, text])
+            matches_json_literal!([first, second, text])
         );
-        expect_true!(
-            body(json!("https://example.com/picture.png")).is_err(),
-            "an image Vertex cannot be given inline must be refused, not dropped"
-        );
+        // An image Vertex cannot be given inline must be refused, not dropped.
+        for (image, reason) in [
+            (json!("https://example.com/picture.png"), "`data:` prefix"),
+            (Value::Null, "must be a `data:image/"),
+            (
+                json!("data:text/plain;base64,Zmlyc3Q="),
+                "must be a `data:image/",
+            ),
+        ] {
+            let error = body(image.clone()).expect_err("the image must be refused");
+            expect_that!(
+                error.to_string(),
+                contains_substring(reason),
+                "refusing `{image}` should say what is wrong with it"
+            );
+        }
     }
 
     #[gtest]
