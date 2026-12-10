@@ -298,7 +298,13 @@ fn openai_image_request<'a>(
 }
 
 fn vertex_image_body(params: &ImageGenerationParams) -> Result<Value, Error> {
+    let unsupported = |field: &str| {
+        Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+            message: format!("Unsupported Vertex image generation option `{field}` or value"),
+        })
+    };
     let mut image_config = json!({});
+    let mut parts = Vec::new();
     for (field, value) in &params.options {
         match (field.as_str(), value.as_str()) {
             ("n", _) if value.as_u64() == Some(1) => {}
@@ -307,19 +313,35 @@ fn vertex_image_body(params: &ImageGenerationParams) -> Result<Value, Error> {
             ("output_format", Some(format @ ("png" | "jpeg"))) => {
                 image_config["imageOutputOptions"] = json!({"mimeType": format!("image/{format}")});
             }
-            _ => {
-                return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
-                    message: format!(
-                        "Unsupported Vertex image generation option `{field}` or value"
-                    ),
-                }));
-            }
+            ("image", _) => parts = vertex_input_images(value).ok_or_else(|| unsupported(field))?,
+            _ => return Err(unsupported(field)),
         }
     }
+    parts.push(json!({"text": params.prompt}));
     Ok(json!({
-        "contents": [{"role": "user", "parts": [{"text": params.prompt}]}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}
     }))
+}
+
+/// The pictures the prompt works from: one `data:image/...;base64,` URL or a list of them.
+fn vertex_input_images(value: &Value) -> Option<Vec<Value>> {
+    let images = match value {
+        Value::Null => return Some(Vec::new()),
+        Value::Array(images) => images.as_slice(),
+        image => std::slice::from_ref(image),
+    };
+    images
+        .iter()
+        .map(|image| {
+            let (mime, data) = image
+                .as_str()?
+                .strip_prefix("data:")?
+                .split_once(";base64,")?;
+            (mime.starts_with("image/") && !data.is_empty())
+                .then(|| json!({"inlineData": {"mimeType": mime, "data": data}}))
+        })
+        .collect()
 }
 
 fn vertex_image_response(bytes: &[u8]) -> Result<ImageGenerationResponse, String> {
@@ -541,6 +563,36 @@ mod tests {
         expect_eq!(response.metadata["usage"]["output_tokens"], 2310);
         expect_true!(
             vertex_image_response(br#"{"promptFeedback":{"blockReason":"SAFETY"}}"#).is_err()
+        );
+    }
+
+    #[gtest]
+    fn vertex_sends_input_images_with_the_prompt() {
+        let body = |image: Value| {
+            let params: ImageGenerationParams = serde_json::from_value(json!({
+                "model": "image-model", "prompt": "make the sweater blue", "image": image
+            }))
+            .expect("valid image generation request");
+            vertex_image_body(&params).map(|body| body["contents"][0]["parts"].clone())
+        };
+        let text = json!({"text": "make the sweater blue"});
+        let first = json!({"inlineData": {"mimeType": "image/jpeg", "data": "Zmlyc3Q="}});
+        let second = json!({"inlineData": {"mimeType": "image/png", "data": "c2Vjb25k"}});
+        expect_eq!(
+            body(json!("data:image/jpeg;base64,Zmlyc3Q=")).expect("one image is accepted"),
+            json!([first, text])
+        );
+        expect_eq!(
+            body(json!([
+                "data:image/jpeg;base64,Zmlyc3Q=",
+                "data:image/png;base64,c2Vjb25k"
+            ]))
+            .expect("a list of images is accepted"),
+            json!([first, second, text])
+        );
+        expect_true!(
+            body(json!("https://example.com/picture.png")).is_err(),
+            "an image Vertex cannot be given inline must be refused, not dropped"
         );
     }
 
