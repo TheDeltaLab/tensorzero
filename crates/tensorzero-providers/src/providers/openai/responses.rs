@@ -4199,6 +4199,20 @@ mod tests {
             "`none` should become the lowest effort on the Responses API too"
         );
         expect_that!(
+            effort_sent_upstream("global.openai.gpt-6.3-astra", "none")
+                .await
+                .as_deref(),
+            some(eq("low")),
+            "Bedrock GPT-6.3 Astra should fall back to `low` on the Responses API too"
+        );
+        expect_that!(
+            effort_sent_upstream("global.openai.gpt-6.3-astra", "xhigh")
+                .await
+                .as_deref(),
+            some(eq("xhigh")),
+            "efforts other than `none` should pass through unchanged for GPT-6.3 Astra"
+        );
+        expect_that!(
             effort_sent_upstream("global.openai.gpt-6.2-sol", "medium")
                 .await
                 .as_deref(),
