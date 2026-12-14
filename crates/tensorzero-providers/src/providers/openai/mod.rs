@@ -1233,7 +1233,7 @@ fn apply_inference_params(
 /// (Volcengine Ark, Xiaomi MiMo, Qwen on Bailian) are deliberately left out:
 /// mapping them would turn thinking back on.
 ///
-/// Chat Completions only: the Responses API of these upstreams still takes `none`.
+/// Shared by both Chat Completions and the Responses API.
 const LOWEST_EFFORT_FOR_MODELS_WITHOUT_NONE: &[(&str, &str)] = &[
     // DeepSeek V4 on Bailian: only `high` and `max`.
     ("deepseek-v4-flash", "high"),
@@ -1256,6 +1256,8 @@ const LOWEST_EFFORT_FOR_MODELS_WITHOUT_NONE: &[(&str, &str)] = &[
     ("openai/gpt-6.2-sol", "low"),
     ("global.openai.gpt-6.1-terra", "low"),
     ("openai/gpt-6.1-terra", "low"),
+    ("global.openai.gpt-6.3-astra", "low"),
+    ("openai/gpt-6.3-astra", "low"),
 ];
 
 /// The effort to send instead of `none`, if `model` rejects `none`.
@@ -6206,6 +6208,20 @@ mod tests {
                 .as_deref(),
             some(eq("low")),
             "Bedrock GPT-6 models should fall back to `low`"
+        );
+        expect_that!(
+            effort_sent_upstream("global.openai.gpt-6.3-astra", "none")
+                .await
+                .as_deref(),
+            some(eq("low")),
+            "Bedrock GPT-6.3 Astra should fall back to `low`"
+        );
+        expect_that!(
+            effort_sent_upstream("openai/gpt-6.3-astra", "none")
+                .await
+                .as_deref(),
+            some(eq("low")),
+            "GPT-6.3 Astra alias should also fall back to `low`"
         );
         expect_that!(
             effort_sent_upstream("ZHIPU/GLM-5.3", "high")
