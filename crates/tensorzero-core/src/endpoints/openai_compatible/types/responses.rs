@@ -7,8 +7,11 @@
 
 use serde::{Deserialize, Serialize, de::Error as _};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
+
+use rust_decimal::Decimal;
+use tensorzero_types::Currency;
 
 use crate::cache::CacheParamsOptions;
 use crate::config::Namespace;
@@ -22,10 +25,11 @@ use crate::endpoints::openai_compatible::types::tool::{
     ChatCompletionToolChoiceOption, OpenAICompatibleFunctionCall, OpenAICompatibleFunctionTool,
     OpenAICompatibleTool, OpenAICompatibleToolCall, OpenAICompatibleToolMessage,
 };
+use crate::endpoints::openai_compatible::types::usage::OpenAICompatibleUsage;
 use crate::error::{Error, ErrorDetails};
 use crate::inference::types::chat_completion_inference_params::ServiceTier;
 use crate::inference::types::current_timestamp;
-use crate::inference::types::{Thought, ThoughtSummaryBlock};
+use crate::inference::types::{Thought, ThoughtSummaryBlock, Usage};
 use crate::tool::OpenAICustomTool;
 
 /// Tool definition accepted by the OpenAI Responses API adapter.
@@ -587,7 +591,13 @@ fn value_kind(value: &Value) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct OpenAICompatibleResponsesInputTokensDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct OpenAICompatibleResponsesUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u32>,
@@ -595,6 +605,39 @@ pub struct OpenAICompatibleResponsesUsage {
     pub output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens_details: Option<OpenAICompatibleResponsesInputTokensDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tensorzero_provider_cache_write_input_tokens: Option<u32>,
+    #[serde(with = "rust_decimal::serde::float_option")]
+    pub tensorzero_cost: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tensorzero_currency: Option<Currency>,
+    /// Per-currency totals keyed by ISO 4217 code. Mixed currencies keep every
+    /// amount here even when `tensorzero_cost` is null.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tensorzero_costs: BTreeMap<String, f64>,
+}
+
+impl From<Usage> for OpenAICompatibleResponsesUsage {
+    fn from(usage: Usage) -> Self {
+        let chat = OpenAICompatibleUsage::from(usage);
+        Self {
+            input_tokens: chat.prompt_tokens,
+            output_tokens: chat.completion_tokens,
+            total_tokens: chat.total_tokens,
+            input_tokens_details: chat.prompt_tokens_details.map(|details| {
+                OpenAICompatibleResponsesInputTokensDetails {
+                    cached_tokens: details.cached_tokens,
+                }
+            }),
+            tensorzero_provider_cache_write_input_tokens: chat
+                .tensorzero_provider_cache_write_input_tokens,
+            tensorzero_cost: chat.tensorzero_cost,
+            tensorzero_currency: chat.tensorzero_currency,
+            tensorzero_costs: chat.tensorzero_costs,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -614,11 +657,7 @@ impl From<(InferenceResponse, String)> for OpenAICompatibleResponsesResponse {
             InferenceResponse::Chat(response) => {
                 let (content, tool_calls, extra) = process_chat_content(response.content);
                 let model = format!("{response_model_prefix}{}", response.variant_name);
-                let usage = OpenAICompatibleResponsesUsage {
-                    input_tokens: response.usage.input_tokens,
-                    output_tokens: response.usage.output_tokens,
-                    total_tokens: response.usage.total_tokens(),
-                };
+                let usage = OpenAICompatibleResponsesUsage::from(response.usage);
                 OpenAICompatibleResponsesResponse {
                     id: format!("resp_{}", response.inference_id),
                     object: "response".to_string(),
@@ -636,11 +675,7 @@ impl From<(InferenceResponse, String)> for OpenAICompatibleResponsesResponse {
             }
             InferenceResponse::Json(response) => {
                 let model = format!("{response_model_prefix}{}", response.variant_name);
-                let usage = OpenAICompatibleResponsesUsage {
-                    input_tokens: response.usage.input_tokens,
-                    output_tokens: response.usage.output_tokens,
-                    total_tokens: response.usage.total_tokens(),
-                };
+                let usage = OpenAICompatibleResponsesUsage::from(response.usage);
                 OpenAICompatibleResponsesResponse {
                     id: format!("resp_{}", response.inference_id),
                     object: "response".to_string(),
@@ -745,7 +780,9 @@ pub fn responses_output_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoints::inference::ChatInferenceResponse;
     use googletest::prelude::*;
+    use googletest_matchers::matches_json_literal;
 
     #[test]
     fn test_string_input_with_instructions() {
@@ -1490,6 +1527,63 @@ mod tests {
         expect_that!(
             params.unknown_fields.contains_key("previous_response_id"),
             eq(true)
+        );
+    }
+
+    #[gtest]
+    fn test_responses_response_reports_cache_reads_and_gateway_cost() {
+        let response = OpenAICompatibleResponsesResponse::from((
+            InferenceResponse::Chat(ChatInferenceResponse {
+                inference_id: Uuid::now_v7(),
+                episode_id: Uuid::now_v7(),
+                variant_name: "test_variant".to_string(),
+                content: vec![],
+                usage: Usage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    provider_cache_read_input_tokens: Some(80),
+                    provider_cache_write_input_tokens: None,
+                    cost: Some(Decimal::new(15, 1)),
+                    currency: Some(Currency::CNY),
+                },
+                raw_usage: None,
+                original_response: None,
+                raw_response: None,
+                finish_reason: None,
+            }),
+            "tensorzero::model_name::".to_string(),
+        ));
+        let body = serde_json::to_value(&response).expect("response serializes");
+        expect_that!(
+            body["usage"],
+            matches_json_literal!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "total_tokens": 120,
+                "input_tokens_details": {"cached_tokens": 80},
+                "tensorzero_cost": 1.5,
+                "tensorzero_currency": "CNY",
+                "tensorzero_costs": {"CNY": 1.5}
+            })
+        );
+    }
+
+    #[gtest]
+    fn test_responses_usage_leaves_out_details_without_cache_reads_or_cost() {
+        let usage = OpenAICompatibleResponsesUsage::from(Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            ..Default::default()
+        });
+        let body = serde_json::to_value(&usage).expect("usage serializes");
+        expect_that!(
+            body,
+            matches_json_literal!({
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 15,
+                "tensorzero_cost": null
+            })
         );
     }
 }

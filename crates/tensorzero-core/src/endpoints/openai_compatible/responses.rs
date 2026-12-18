@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::endpoints::inference::{InferenceOutput, InferenceResponseChunk, InferenceStream};
 use crate::endpoints::openai_compatible::types::responses::{
     OpenAICompatibleResponsesParams, OpenAICompatibleResponsesResponse,
+    OpenAICompatibleResponsesUsage,
 };
 use crate::endpoints::openai_compatible::types::streaming::{
     SerializedSseEvent, value_to_sse_frame,
@@ -593,7 +594,8 @@ impl ResponsesStreamState {
         // restore output-index order for the terminal `output` array.
         self.completed_items
             .sort_by_key(|(output_index, _)| *output_index);
-        let usage = self.last_usage.take().unwrap_or_default();
+        let usage =
+            OpenAICompatibleResponsesUsage::from(self.last_usage.take().unwrap_or_default());
         let output_items: Vec<Value> = self
             .completed_items
             .iter()
@@ -610,11 +612,7 @@ impl ResponsesStreamState {
                     "status": "completed",
                     "model": self.model,
                     "output": output_items,
-                    "usage": {
-                        "input_tokens": usage.input_tokens,
-                        "output_tokens": usage.output_tokens,
-                        "total_tokens": usage.total_tokens(),
-                    },
+                    "usage": usage,
                 }
             }),
         ));
@@ -739,7 +737,7 @@ mod tests {
     use crate::endpoints::openai_compatible::stream_aggregator::AggregatePart;
     use crate::inference::types::{TextChunk, ThoughtChunk, UnknownChunk};
     use crate::tool::ToolCallChunk;
-    use googletest::matchers::{elements_are, eq};
+    use googletest::matchers::{elements_are, eq, near, none, some};
     use googletest::{assert_that, expect_that, gtest};
 
     fn chat_chunk(
@@ -781,6 +779,17 @@ mod tests {
         Usage {
             input_tokens: Some(10),
             output_tokens: Some(5),
+            ..Default::default()
+        }
+    }
+
+    fn test_usage_with_cache_and_cost() -> Usage {
+        Usage {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            provider_cache_read_input_tokens: Some(80),
+            cost: Some(rust_decimal::Decimal::new(15, 1)),
+            currency: Some(tensorzero_types::Currency::CNY),
             ..Default::default()
         }
     }
@@ -1271,5 +1280,66 @@ mod tests {
             completed["output"][0]["content"][0]["text"].as_str(),
             eq(Some("Hello!"))
         );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_terminal_usage_reports_cache_reads_and_gateway_cost() {
+        let frames = collect_frames(
+            vec![chat_chunk(
+                Uuid::now_v7(),
+                vec![text_block("hi")],
+                Some(test_usage_with_cache_and_cost()),
+            )],
+            None,
+        )
+        .await;
+        let completed = frames
+            .iter()
+            .find(|(event, _)| event.as_deref() == Some("response.completed"))
+            .expect("response.completed frame");
+        let usage = &completed.1["response"]["usage"];
+        expect_that!(usage["input_tokens"].as_u64(), eq(Some(100)));
+        expect_that!(usage["output_tokens"].as_u64(), eq(Some(20)));
+        expect_that!(usage["total_tokens"].as_u64(), eq(Some(120)));
+        expect_that!(
+            usage["input_tokens_details"]["cached_tokens"].as_u64(),
+            eq(Some(80)),
+            "cache reads reported by the provider reach the terminal usage"
+        );
+        expect_that!(
+            usage["tensorzero_cost"].as_f64(),
+            some(near(1.5, 0.0)),
+            "gateway cost reaches the terminal usage"
+        );
+        expect_that!(usage["tensorzero_currency"].as_str(), eq(Some("CNY")));
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_terminal_usage_without_cost_or_cache_detail() {
+        let frames = collect_frames(
+            vec![chat_chunk(
+                Uuid::now_v7(),
+                vec![text_block("hi")],
+                Some(test_usage()),
+            )],
+            None,
+        )
+        .await;
+        let completed = frames
+            .iter()
+            .find(|(event, _)| event.as_deref() == Some("response.completed"))
+            .expect("response.completed frame");
+        let usage = &completed.1["response"]["usage"];
+        expect_that!(usage["input_tokens"].as_u64(), eq(Some(10)));
+        expect_that!(usage["output_tokens"].as_u64(), eq(Some(5)));
+        expect_that!(usage["total_tokens"].as_u64(), eq(Some(15)));
+        expect_that!(
+            usage.get("input_tokens_details"),
+            none(),
+            "no cache detail is invented when the provider reports none"
+        );
+        expect_that!(usage["tensorzero_cost"], eq(&Value::Null));
     }
 }
