@@ -28,6 +28,12 @@ fn rejects_image_prices_which_cannot_bill_the_target() {
             r#"{qima_output_1k = "0.18"}"#,
             "0.02",
         ),
+        (
+            "image_generation",
+            "byteplus",
+            r#"{qima_output_1k = "0.18"}"#,
+            "0.02",
+        ),
         ("image_generation", "alibaba", "[]", "0.02"),
         ("image_generation", "alibaba", "{}", "0.02"),
         (
@@ -43,6 +49,7 @@ fn rejects_image_prices_which_cannot_bill_the_target() {
             "-0.02",
         ),
         ("image_generation", "volcengine", "[]", "0.05"),
+        ("image_generation", "byteplus", "[]", "0.05"),
     ] {
         let config = format!(
             r#"
@@ -56,6 +63,67 @@ fn rejects_image_prices_which_cannot_bill_the_target() {
         );
         let alias: UninitializedModelAlias = toml::from_str(&config).expect("valid TOML");
         assert!(alias.validate_image_pricing("test").is_err(), "{config}");
+    }
+}
+
+#[googletest::gtest]
+fn byteplus_image_aliases_bill_pixel_tiers_like_ark() {
+    let alias: UninitializedModelAlias = toml::from_str(
+        r#"
+            task = "image_generation"
+            targets = [{provider = "byteplus", model = "dola-seedream-5-5-261028"}]
+            [image_pricing]
+            currency = "USD"
+            input_per_image = "0.008"
+            output_per_image = [
+                { up_to_pixels = 2601123, price = "0.020" },
+                { up_to_pixels = 4624220, price = "0.035" },
+                { up_to_pixels = 8294400, price = "0.079" },
+            ]
+        "#,
+    )
+    .expect("valid TOML");
+    alias
+        .validate_image_pricing("dola-seedream-5-5-261028")
+        .expect("BytePlus ModelArk bills each output image by its pixels");
+}
+
+#[googletest::gtest]
+#[tokio::test]
+async fn image_generation_alias_targets_must_use_an_image_provider() {
+    async fn load(provider: &str) -> Result<UnwrittenConfig, Error> {
+        let config_str = format!(
+            r#"
+                [model_aliases."image"]
+                task = "image_generation"
+                targets = [{{provider = "{provider}", model = "image"}}]
+            "#
+        );
+        let table = DeTable::parse(&config_str).expect("valid TOML");
+        Box::pin(Config::load_unwritten_config(ConfigInput::Fresh(table))).await
+    }
+
+    let config = load("byteplus")
+        .await
+        .expect("BytePlus ModelArk serves image generation");
+    let alias = config
+        .models
+        .model_aliases
+        .resolve("image", Some("image_generation"))
+        .expect("the image alias should be loaded");
+    expect_eq!(alias.targets[0].provider_type.as_ref(), "byteplus");
+
+    for provider in ["mimo", "siliconflow"] {
+        let error = load(provider)
+            .await
+            .expect_err("chat-only providers cannot serve image generation")
+            .to_string();
+        expect_that!(
+            error,
+            contains_substring(
+                "requires one target using openrouter, alibaba, volcengine, byteplus, or gcp_vertex_gemini"
+            )
+        );
     }
 }
 

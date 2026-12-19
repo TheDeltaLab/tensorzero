@@ -28,8 +28,8 @@ use crate::endpoints::validate_tags;
 use crate::error::{Error, ErrorDetails};
 use crate::inference::types::{ApiType, Latency, Usage, current_timestamp};
 use crate::model::{
-    ALIBABA_DEFAULT_API_ROOT, ProviderConfig, VOLCENGINE_DEFAULT_API_ROOT,
-    openai_compatible_shorthand_api_base,
+    ALIBABA_DEFAULT_API_ROOT, BYTEPLUS_DEFAULT_API_ROOT, ProviderConfig,
+    VOLCENGINE_DEFAULT_API_ROOT, openai_compatible_shorthand_api_base,
 };
 use crate::utils::gateway::{AppState, AppStateData};
 
@@ -200,7 +200,7 @@ async fn generate_images(
     // Keep image bytes and signed URLs in the client response only.
     let successful = result.data.iter().filter(|item| item["error"].is_null());
     let mut summary = json!({"kind": IMAGE_GENERATION_ENDPOINT, "count": successful.clone().count(), "usage": result.metadata.get("usage")});
-    if provider.as_ref() == "volcengine" {
+    if reports_output_sizes(&provider) {
         summary["output_sizes"] = json!(
             successful
                 .map(|item| item["size"].as_str())
@@ -251,6 +251,12 @@ async fn generate_images(
     Ok(Json(result).into_response())
 }
 
+/// Volcengine Ark and BytePlus ModelArk report each generated image or layer at
+/// its own resolution in `data[].size`; pixel-tier prices need all of them.
+fn reports_output_sizes(provider: &str) -> bool {
+    matches!(provider, "volcengine" | "byteplus")
+}
+
 fn openai_image_request<'a>(
     http_client: &'a TensorzeroHttpClient,
     provider: &str,
@@ -265,15 +271,28 @@ fn openai_image_request<'a>(
             "images/generations",
             "ALIBABA_API_KEY",
         ),
-        "volcengine" => (
-            openai_compatible_shorthand_api_base(
-                "VOLCENGINE_BASE_URL",
-                VOLCENGINE_DEFAULT_API_ROOT,
-                false,
-            )?,
-            "images/generations",
-            "VOLCENGINE_API_KEY",
-        ),
+        // BytePlus ModelArk is the international Volcengine Ark: the same `/api/v3`
+        // root (no `/v1` suffix) and the same request, response and metering protocol.
+        "volcengine" | "byteplus" => {
+            let (base_url_env, default_root, api_key_env) = if provider == "byteplus" {
+                (
+                    "BYTEPLUS_BASE_URL",
+                    BYTEPLUS_DEFAULT_API_ROOT,
+                    "BYTEPLUS_API_KEY",
+                )
+            } else {
+                (
+                    "VOLCENGINE_BASE_URL",
+                    VOLCENGINE_DEFAULT_API_ROOT,
+                    "VOLCENGINE_API_KEY",
+                )
+            };
+            (
+                openai_compatible_shorthand_api_base(base_url_env, default_root, false)?,
+                "images/generations",
+                api_key_env,
+            )
+        }
         "openrouter" => (
             openai_compatible_shorthand_api_base(
                 "OPENROUTER_BASE_URL",
@@ -678,19 +697,91 @@ mod tests {
 
     #[gtest]
     fn ark_bills_each_generated_layer_at_its_own_resolution() {
-        let pricing = serde_json::from_value(json!({
-            "currency":"CNY", "input_per_image":"0.05",
-            "output_per_image":[{"up_to_pixels":2610000,"price":"0.13"},{"up_to_pixels":4630000,"price":"0.23"},{"up_to_pixels":8300000,"price":"0.52"}]
-        })).expect("valid Ark rates");
-        let mut body = json!({"usage":{"input_images":2,"generated_images":3},
-            "output_sizes":["1800x1450","2048x2048","2880x2880"]});
-        let usage = image_usage("volcengine", &body, Some(&pricing), false);
-        expect_eq!(usage.cost, Some(Decimal::new(98, 2)));
-        expect_eq!(usage.currency, Some(Currency::CNY));
-        body["output_sizes"][2] = Value::Null;
+        // BytePlus ModelArk meters exactly like Volcengine Ark, in USD.
+        for (provider, currency) in [("volcengine", Currency::CNY), ("byteplus", Currency::USD)] {
+            let pricing = serde_json::from_value(json!({
+                "currency":currency, "input_per_image":"0.05",
+                "output_per_image":[{"up_to_pixels":2610000,"price":"0.13"},{"up_to_pixels":4630000,"price":"0.23"},{"up_to_pixels":8300000,"price":"0.52"}]
+            }))
+            .expect("valid Ark rates");
+            let mut body = json!({"usage":{"input_images":2,"generated_images":3},
+                "output_sizes":["1800x1450","2048x2048","2880x2880"]});
+            let usage = image_usage(provider, &body, Some(&pricing), false);
+            expect_eq!(usage.cost, Some(Decimal::new(98, 2)));
+            expect_eq!(usage.currency, Some(currency));
+            body["output_sizes"][2] = Value::Null;
+            expect_eq!(
+                image_usage(provider, &body, Some(&pricing), false).cost,
+                None
+            );
+        }
+    }
+
+    #[gtest]
+    fn byteplus_sends_ark_image_requests_with_its_own_key_and_base_url() {
+        fn missing_key_error(request: Result<TensorzeroRequestBuilder<'_>, Error>) -> Error {
+            let Err(error) = request else {
+                unreachable!("the image request must fail without its API key")
+            };
+            error
+        }
+
+        for provider in ["volcengine", "byteplus"] {
+            expect_true!(reports_output_sizes(provider));
+        }
+        expect_false!(reports_output_sizes("alibaba"));
+
+        let http_client = TensorzeroHttpClient::new_testing().expect("test HTTP client");
+        tensorzero_unsafe_helpers::remove_env_var_tests_only("BYTEPLUS_BASE_URL");
+        tensorzero_unsafe_helpers::remove_env_var_tests_only("BYTEPLUS_API_KEY");
+        let missing = missing_key_error(openai_image_request(&http_client, "byteplus"));
+        let ErrorDetails::ApiKeyMissing { message, .. } = missing.get_details() else {
+            unreachable!("BytePlus without a key must fail with ApiKeyMissing")
+        };
+        expect_that!(
+            message.as_str(),
+            contains_substring("BYTEPLUS_API_KEY is not set")
+        );
+
+        tensorzero_unsafe_helpers::set_env_var_tests_only("BYTEPLUS_API_KEY", "test-byteplus-key");
+        let request = openai_image_request(&http_client, "byteplus")
+            .expect("BytePlus image request")
+            .build_for_test()
+            .expect("built BytePlus image request");
         expect_eq!(
-            image_usage("volcengine", &body, Some(&pricing), false).cost,
-            None
+            request.url().as_str(),
+            "https://ark.ap-southeast.bytepluses.com/api/v3/images/generations"
+        );
+        expect_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer test-byteplus-key")
+        );
+
+        tensorzero_unsafe_helpers::set_env_var_tests_only(
+            "BYTEPLUS_BASE_URL",
+            "http://127.0.0.1:3030/api/v3/",
+        );
+        let request = openai_image_request(&http_client, "byteplus")
+            .expect("BytePlus image request")
+            .build_for_test()
+            .expect("built BytePlus image request");
+        expect_eq!(
+            request.url().as_str(),
+            "http://127.0.0.1:3030/api/v3/images/generations"
+        );
+
+        // Volcengine keeps its own credential; the BytePlus key must not leak to it.
+        tensorzero_unsafe_helpers::remove_env_var_tests_only("VOLCENGINE_API_KEY");
+        let missing = missing_key_error(openai_image_request(&http_client, "volcengine"));
+        let ErrorDetails::ApiKeyMissing { message, .. } = missing.get_details() else {
+            unreachable!("Volcengine without a key must fail with ApiKeyMissing")
+        };
+        expect_that!(
+            message.as_str(),
+            contains_substring("VOLCENGINE_API_KEY is not set")
         );
     }
 
@@ -705,6 +796,12 @@ mod tests {
             ),
             (
                 "volcengine",
+                json!({"usage":{"generated_images":1},"output_sizes":["1024x1024"]}),
+                json!([{"up_to_pixels":2610000,"price":"0.18"}]),
+                "input_images",
+            ),
+            (
+                "byteplus",
                 json!({"usage":{"generated_images":1},"output_sizes":["1024x1024"]}),
                 json!([{"up_to_pixels":2610000,"price":"0.18"}]),
                 "input_images",
@@ -758,7 +855,7 @@ mod tests {
 
     #[gtest]
     fn image_usage_accepts_both_token_conventions() {
-        for provider in ["openrouter", "alibaba", "volcengine"] {
+        for provider in ["openrouter", "alibaba", "volcengine", "byteplus"] {
             for metering in [
                 json!({"input_tokens":10,"output_tokens":30,"total_tokens":40}),
                 json!({"prompt_tokens":10,"completion_tokens":30,"total_tokens":40}),
