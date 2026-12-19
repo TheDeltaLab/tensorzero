@@ -1752,11 +1752,11 @@ impl Config {
                     }));
                 }
                 if uninit_alias.task.as_deref() == Some("image_generation")
-                    && !matches!(uninit_alias.targets.as_slice(), [target] if matches!(target.provider.as_str(), "openrouter" | "alibaba" | "volcengine" | "gcp_vertex_gemini"))
+                    && !matches!(uninit_alias.targets.as_slice(), [target] if matches!(target.provider.as_str(), "openrouter" | "alibaba" | "volcengine" | "byteplus" | "gcp_vertex_gemini"))
                 {
                     return Err(Error::new(ErrorDetails::Config {
                         message: format!(
-                            "Image generation alias '{name}' requires one target using openrouter, alibaba, volcengine, or gcp_vertex_gemini"
+                            "Image generation alias '{name}' requires one target using openrouter, alibaba, volcengine, byteplus, or gcp_vertex_gemini"
                         ),
                     }));
                 }
@@ -2214,7 +2214,10 @@ impl UninitializedModelAlias {
                     ));
                 }
             }
-            ([target], ImageOutputRates::ByPixels(rates)) if target.provider == "volcengine" => {
+            // Volcengine Ark and BytePlus ModelArk bill each image or layer by its pixels.
+            ([target], ImageOutputRates::ByPixels(rates))
+                if matches!(target.provider.as_str(), "volcengine" | "byteplus") =>
+            {
                 if rates.is_empty()
                     || rates
                         .iter()
@@ -2230,7 +2233,7 @@ impl UninitializedModelAlias {
             }
             _ => {
                 return Err(invalid(
-                    "use named tiers for Alibaba, pixel tiers for Volcengine, token pricing for Vertex Gemini, and upstream cost for OpenRouter",
+                    "use named tiers for Alibaba, pixel tiers for Volcengine Ark or BytePlus ModelArk, token pricing for Vertex Gemini, and upstream cost for OpenRouter",
                 ));
             }
         }

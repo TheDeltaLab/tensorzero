@@ -1650,11 +1650,13 @@ pub use tensorzero_inference_types::credentials::{
 };
 
 /// Default API roots for OpenAI-compatible Chinese providers.
-/// TensorZero appends `/v1` (except Volcengine Ark, which already includes `/api/v3`).
+/// TensorZero appends `/v1` (except Volcengine Ark and BytePlus ModelArk, which already include `/api/v3`).
 pub(crate) const ALIBABA_DEFAULT_API_ROOT: &str = "https://dashscope.aliyuncs.com/compatible-mode";
 pub(crate) const MIMO_DEFAULT_API_ROOT: &str = "https://api.xiaomimimo.com";
 pub(crate) const SILICONFLOW_DEFAULT_API_ROOT: &str = "https://api.siliconflow.cn";
 pub(crate) const VOLCENGINE_DEFAULT_API_ROOT: &str = "https://ark.cn-beijing.volces.com/api/v3";
+/// BytePlus ModelArk (the international Volcengine Ark), Johor AP region.
+pub(crate) const BYTEPLUS_DEFAULT_API_ROOT: &str = "https://ark.ap-southeast.bytepluses.com/api/v3";
 
 pub(crate) fn openai_compatible_shorthand_api_base_from_raw(
     raw: &str,
