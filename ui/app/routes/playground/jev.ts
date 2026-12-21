@@ -1,7 +1,7 @@
 // Modified by Delta-AI under Apache 2.0
 
 export const JEV_MODELS = [
-  "decision-model-preview",
+  "decision-model",
   "jev-latest",
   "jev-1.13",
   "jev",
