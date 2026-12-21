@@ -1,6 +1,6 @@
 // Modified by Delta-AI under Apache 2.0
 //! `POST /v1/systemone` for TypeSafe System One models such as Jev and the
-//! Aliyun Bailian decision model (`decision-model-preview`).
+//! Aliyun Bailian decision model (`decision-model`).
 //!
 //! These models do not generate text. Callers send `{ model, state, questions }`
 //! and receive typed answers. Both upstreams speak the same System One wire
@@ -13,10 +13,9 @@
 //!
 //! Bare names `jev` and `jev-latest` route to `~typesafe/jev-latest`.
 //! `jev-1.13` and `jev-1.13.0` route to `typesafe/jev-1.13`. Bare
-//! `decision-model` and `decision-model-preview` route to Aliyun's
-//! `decision-model-preview`. An explicit `openrouter::…` / `alibaba::…`
-//! shorthand is forwarded as-is after the same normalization, so a future
-//! model id works without a gateway change.
+//! `decision-model` routes to Aliyun's `decision-model`. An explicit
+//! `openrouter::…` / `alibaba::…` shorthand is forwarded as-is after the
+//! same normalization, so a future model id works without a gateway change.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -56,6 +55,9 @@ const JEV_INPUT_USD_PER_TOKEN: Decimal = Decimal::from_parts(42, 0, 0, false, 9)
 /// so deployments set `ALIBABA_SYSTEMONE_BASE_URL` to their workspace root;
 /// this public root is only the fallback default.
 const ALIBABA_SYSTEMONE_DEFAULT_API_ROOT: &str = "https://dashscope.aliyuncs.com/compatible-mode";
+/// The Bailian decision model served by the built-in route, forwarded under
+/// its own id.
+const BAILIAN_DECISION_MODEL: &str = "decision-model";
 
 #[derive(Debug, Deserialize)]
 pub struct SystemOneParams {
@@ -207,20 +209,21 @@ pub(crate) fn resolve_systemone_model(
     if let Some(upstream) = builtin_jev_model(model) {
         return Ok(format!("openrouter::{upstream}"));
     }
-    if let Some(upstream) = builtin_decision_model(model) {
-        return Ok(format!("alibaba::{upstream}"));
+    if model == BAILIAN_DECISION_MODEL {
+        return Ok(format!("alibaba::{BAILIAN_DECISION_MODEL}"));
     }
     Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
         message: format!(
-            "System One model `{model}` is not supported. Use `jev`, `jev-1.13`, `decision-model-preview`, `openrouter::typesafe/<model>`, or `alibaba::<model>`."
+            "System One model `{model}` is not supported. Use `jev`, `jev-1.13`, `decision-model`, `openrouter::typesafe/<model>`, or `alibaba::<model>`."
         ),
     }))
 }
 
+/// Only OpenRouter model ids have aliases to fold; every other provider's id
+/// is forwarded exactly as written.
 fn canonicalize_systemone_target(provider: &str, model: &str) -> String {
     let model = match provider {
         "openrouter" => normalize_openrouter_systemone_model(model),
-        "alibaba" => builtin_decision_model(model).unwrap_or(model).to_string(),
         _ => model.to_string(),
     };
     format!("{provider}::{model}")
@@ -243,15 +246,6 @@ fn builtin_jev_model(model: &str) -> Option<String> {
 
 fn normalize_openrouter_systemone_model(model: &str) -> String {
     builtin_jev_model(model).unwrap_or_else(|| model.to_string())
-}
-
-/// Bare Bailian decision-model names and their canonical upstream id.
-/// `decision-model-preview` is currently the only published id.
-fn builtin_decision_model(model: &str) -> Option<&'static str> {
-    match model {
-        "decision-model" | "decision-model-preview" => Some("decision-model-preview"),
-        _ => None,
-    }
 }
 
 fn validate_systemone_body(state: &Value, questions: &Map<String, Value>) -> Result<(), Error> {
@@ -398,7 +392,7 @@ fn split_provider_model(model: &str) -> Result<(&str, &str), Error> {
     model.split_once("::").ok_or_else(|| {
         Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
             message: format!(
-                "System One model `{model}` is not a provider shorthand. Use `jev`, `decision-model-preview`, or `alibaba::decision-model-preview`."
+                "System One model `{model}` is not a provider shorthand. Use `jev`, `decision-model`, or `alibaba::decision-model`."
             ),
         })
     })
@@ -413,8 +407,9 @@ pub(crate) fn usage_from_systemone(provider: &str, body: &Value) -> Usage {
     let output_tokens = as_u32("output_tokens").or_else(|| as_u32("completion_tokens"));
     let reported_cost = usage.get("cost").and_then(json_decimal);
     // OpenRouter does not report a cost for Jev, so the published list price
-    // is applied. Aliyun's decision model is a preview with no published
-    // price — usage is recorded without a cost.
+    // is applied. Bailian reports no cost either and this built-in route has
+    // no per-deployment price configuration, so the decision model is recorded
+    // without a cost.
     let cost = reported_cost.or_else(|| {
         (provider == "openrouter")
             .then(|| input_tokens.map(|tokens| Decimal::from(tokens) * JEV_INPUT_USD_PER_TOKEN))
@@ -558,38 +553,33 @@ mod tests {
     }
 
     #[gtest]
-    fn bare_decision_model_names_route_to_alibaba() {
+    fn bare_decision_model_routes_to_the_ga_upstream() {
         let aliases = ModelAliasTable::default();
         expect_eq!(
-            resolve_systemone_model("decision-model-preview", None, &aliases).unwrap(),
-            "alibaba::decision-model-preview"
-        );
-        expect_eq!(
             resolve_systemone_model("decision-model", None, &aliases).unwrap(),
-            "alibaba::decision-model-preview"
+            "alibaba::decision-model"
         );
         expect_eq!(
-            resolve_systemone_model("decision-model-preview", Some("alibaba"), &aliases).unwrap(),
-            "alibaba::decision-model-preview"
+            resolve_systemone_model("decision-model", Some("alibaba"), &aliases).unwrap(),
+            "alibaba::decision-model"
         );
         expect_eq!(
             resolve_systemone_model("tensorzero::model_name::decision-model", None, &aliases)
                 .unwrap(),
-            "alibaba::decision-model-preview"
+            "alibaba::decision-model"
         );
     }
 
     #[gtest]
-    fn explicit_alibaba_shorthand_keeps_unknown_future_ids() {
+    fn explicit_alibaba_shorthand_is_forwarded_as_written() {
         let aliases = ModelAliasTable::default();
         expect_eq!(
             resolve_systemone_model("alibaba::decision-model-pro", None, &aliases).unwrap(),
             "alibaba::decision-model-pro"
         );
-        // An alibaba shorthand canonicalizes bare decision-model names.
         expect_eq!(
             resolve_systemone_model("alibaba::decision-model", None, &aliases).unwrap(),
-            "alibaba::decision-model-preview"
+            "alibaba::decision-model"
         );
     }
 
@@ -650,7 +640,7 @@ mod tests {
             usage.cost,
             Some(Decimal::from(12) * JEV_INPUT_USD_PER_TOKEN)
         );
-        // Aliyun's decision model has no published price — usage only.
+        // Bailian reports no cost and the built-in route has no price config — usage only.
         let alibaba_usage = usage_from_systemone("alibaba", &body);
         expect_eq!(alibaba_usage.input_tokens, Some(12));
         expect_eq!(alibaba_usage.cost, None);

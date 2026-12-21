@@ -91,7 +91,7 @@ fn byteplus_image_aliases_bill_pixel_tiers_like_ark() {
 #[googletest::gtest]
 #[tokio::test]
 async fn image_generation_alias_targets_must_use_an_image_provider() {
-    async fn load(provider: &str) -> Result<UnwrittenConfig, Error> {
+    async fn load(provider: &str) -> std::result::Result<UnwrittenConfig, Error> {
         let config_str = format!(
             r#"
                 [model_aliases."image"]
@@ -99,7 +99,8 @@ async fn image_generation_alias_targets_must_use_an_image_provider() {
                 targets = [{{provider = "{provider}", model = "image"}}]
             "#
         );
-        let table = DeTable::parse(&config_str).expect("valid TOML");
+        // `ConfigInput::Fresh` takes a plain `toml::Table`, not a `DeTable`.
+        let table = toml::from_str::<toml::Table>(&config_str).expect("valid TOML");
         Box::pin(Config::load_unwritten_config(ConfigInput::Fresh(table))).await
     }
 
