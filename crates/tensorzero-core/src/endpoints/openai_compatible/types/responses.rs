@@ -613,8 +613,10 @@ pub struct OpenAICompatibleResponsesUsage {
     pub tensorzero_cost: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tensorzero_currency: Option<Currency>,
-    /// Per-currency totals keyed by ISO 4217 code. Mixed currencies keep every
-    /// amount here even when `tensorzero_cost` is null.
+    /// Per-currency totals keyed by ISO 4217 code, filled from a `Usage` that
+    /// carries a figure. A `Usage` already summed across currencies carries none
+    /// and leaves the map empty; the split survives only where priced calls are
+    /// summed one by one (`OpenAICompatibleUsage::sum_usage_strict`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tensorzero_costs: BTreeMap<String, f64>,
 }
@@ -1573,6 +1575,29 @@ mod tests {
         let usage = OpenAICompatibleResponsesUsage::from(Usage {
             input_tokens: Some(10),
             output_tokens: Some(5),
+            ..Default::default()
+        });
+        let body = serde_json::to_value(&usage).expect("usage serializes");
+        expect_that!(
+            body,
+            matches_json_literal!({
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 15,
+                "tensorzero_cost": null
+            })
+        );
+    }
+
+    #[gtest]
+    fn test_responses_usage_of_a_sum_across_currencies_lists_no_split() {
+        // Core sums a best-of-N across currencies into a `Usage` with no figure.
+        // The per-currency split is not kept there, so none is reported here.
+        let usage = OpenAICompatibleResponsesUsage::from(Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cost: None,
+            currency: None,
             ..Default::default()
         });
         let body = serde_json::to_value(&usage).expect("usage serializes");

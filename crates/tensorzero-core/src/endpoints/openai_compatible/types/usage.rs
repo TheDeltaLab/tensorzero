@@ -41,8 +41,10 @@ pub struct OpenAICompatibleUsage {
     pub tensorzero_cost: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tensorzero_currency: Option<Currency>,
-    /// Per-currency totals keyed by ISO 4217 code. Mixed currencies keep every
-    /// amount here even when `tensorzero_cost` is null.
+    /// Per-currency totals keyed by ISO 4217 code, filled from a `Usage` that
+    /// carries a figure. A `Usage` already summed across currencies carries none
+    /// and leaves the map empty; `sum_usage_strict` keeps the split where priced
+    /// calls are summed one by one.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tensorzero_costs: BTreeMap<String, f64>,
 }
