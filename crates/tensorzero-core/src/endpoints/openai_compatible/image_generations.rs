@@ -719,9 +719,13 @@ mod tests {
 
     #[gtest]
     fn byteplus_sends_ark_image_requests_with_its_own_key_and_base_url() {
-        fn missing_key_error(request: Result<TensorzeroRequestBuilder<'_>, Error>) -> Error {
+        // `googletest::prelude::*` shadows `Result`, so spell out `std::result::Result`.
+        // `unreachable!` is denied workspace-wide; `panic!` is allowed in tests.
+        fn missing_key_error(
+            request: std::result::Result<TensorzeroRequestBuilder<'_>, Error>,
+        ) -> Error {
             let Err(error) = request else {
-                unreachable!("the image request must fail without its API key")
+                panic!("the image request must fail without its API key")
             };
             error
         }
@@ -736,7 +740,7 @@ mod tests {
         tensorzero_unsafe_helpers::remove_env_var_tests_only("BYTEPLUS_API_KEY");
         let missing = missing_key_error(openai_image_request(&http_client, "byteplus"));
         let ErrorDetails::ApiKeyMissing { message, .. } = missing.get_details() else {
-            unreachable!("BytePlus without a key must fail with ApiKeyMissing")
+            panic!("BytePlus without a key must fail with ApiKeyMissing")
         };
         expect_that!(
             message.as_str(),
@@ -777,7 +781,7 @@ mod tests {
         tensorzero_unsafe_helpers::remove_env_var_tests_only("VOLCENGINE_API_KEY");
         let missing = missing_key_error(openai_image_request(&http_client, "volcengine"));
         let ErrorDetails::ApiKeyMissing { message, .. } = missing.get_details() else {
-            unreachable!("Volcengine without a key must fail with ApiKeyMissing")
+            panic!("Volcengine without a key must fail with ApiKeyMissing")
         };
         expect_that!(
             message.as_str(),
