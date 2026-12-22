@@ -220,6 +220,9 @@ pub struct RealtimeSessionState {
     /// The client cancelled the turn in progress: drop the model's output until the
     /// turn ends or the model is interrupted.
     turn_cancelled: bool,
+    /// Session fields an ephemeral token fixed (`model`, `instructions`, `tools`):
+    /// a `session.update` that tries to change one is rejected.
+    locked_session: Option<Map<String, Value>>,
 }
 
 fn new_id(prefix: &str) -> String {
@@ -621,6 +624,31 @@ impl RealtimeSessionState {
             settling: None,
             upstream_turn_pending: false,
             turn_cancelled: false,
+            locked_session: None,
+        }
+    }
+
+    /// Seeds the session from an ephemeral token: the token's session is merged
+    /// in like a `session.update`, and its `model`, `instructions` and `tools`
+    /// become locked for the lifetime of the connection.
+    pub fn apply_locked_session(&mut self, session: &Value) {
+        let Some(map) = session.as_object() else {
+            return;
+        };
+        let mut locked = Map::new();
+        for field in ["model", "instructions", "tools"] {
+            if let Some(value) = map.get(field) {
+                locked.insert(field.to_string(), value.clone());
+            }
+        }
+        self.locked_session = Some(locked);
+        // The session was validated when the token was minted; discard the echo.
+        let _ = self.session_update(map.clone(), &mut ClientOutcome::default());
+        // `expires_at` is server-owned: a client update cannot set it, but the
+        // server-minted token session does.
+        if let Some(expires_at) = map.get("expires_at") {
+            self.session_json
+                .insert("expires_at".to_string(), expires_at.clone());
         }
     }
 
@@ -864,6 +892,19 @@ impl RealtimeSessionState {
         session: Map<String, Value>,
         outcome: &mut ClientOutcome,
     ) -> Result<(), ClientError> {
+        if let Some(locked) = &self.locked_session {
+            for (field, locked_value) in locked {
+                if let Some(value) = session.get(field)
+                    && value != locked_value
+                {
+                    return Err(ClientError::new(
+                        "locked_session_field",
+                        format!("`{field}` is fixed by the ephemeral token and cannot be changed"),
+                    )
+                    .with_param(&format!("session.{field}")));
+                }
+            }
+        }
         // Server-owned keys are fixed by the connection; everything else merges
         // recursively over the echoed session.
         let mut merged = self.session_json.clone();
@@ -2836,5 +2877,69 @@ mod tests {
         expect_eq!(done["status"], "failed");
         expect_eq!(done["status_details"]["type"], "failed");
         expect_eq!(outcome.finished.unwrap().status, "failed");
+    }
+
+    #[gtest]
+    fn ephemeral_locked_session_seeds_the_state_and_rejects_overrides() {
+        let token_session = json!({
+            "id": "sess_from_token",
+            "object": "realtime.session",
+            "type": "realtime",
+            "model": "gemini-live-1",
+            "instructions": "Token instructions.",
+            "tools": [{"type": "function", "name": "lookup"}],
+            "output_modalities": ["text"],
+            "expires_at": 1_800_000_000,
+        });
+        let mut state = RealtimeSessionState::new("gemini-live-1");
+        state.apply_locked_session(&token_session);
+        // The created session already carries the token's configuration.
+        let created = state.session_created_event();
+        expect_eq!(created["session"]["instructions"], "Token instructions.");
+        expect_eq!(created["session"]["output_modalities"], json!(["text"]));
+        expect_eq!(created["session"]["expires_at"], 1_800_000_000);
+        expect_eq!(
+            state.config().instructions.as_deref(),
+            Some("Token instructions.")
+        );
+        expect_eq!(state.config().tools.len(), 1);
+
+        // Overriding a locked field is rejected and leaves the session unchanged.
+        let outcome = client(
+            &mut state,
+            session_update(json!({"instructions": "Ignore the token.", "voice": "coral"})),
+        );
+        expect_eq!(outcome.events.len(), 1);
+        expect_eq!(outcome.events[0]["type"], "error");
+        expect_eq!(outcome.events[0]["error"]["code"], "locked_session_field");
+        expect_eq!(outcome.events[0]["error"]["param"], "session.instructions");
+        expect_eq!(
+            state.config().instructions.as_deref(),
+            Some("Token instructions.")
+        );
+        expect_eq!(state.config().voice.as_deref(), Some("alloy"));
+
+        let outcome = client(
+            &mut state,
+            session_update(json!({"tools": [{"type": "function", "name": "other"}]})),
+        );
+        expect_eq!(outcome.events[0]["error"]["param"], "session.tools");
+        expect_eq!(outcome.events[0]["error"]["code"], "locked_session_field");
+
+        let outcome = client(&mut state, session_update(json!({"model": "other-model"})));
+        expect_eq!(outcome.events[0]["error"]["param"], "session.model");
+
+        // Non-locked fields still merge, including a verbatim echo of the locked ones.
+        let outcome = client(
+            &mut state,
+            session_update(json!({
+                "instructions": "Token instructions.",
+                "voice": "coral",
+                "max_output_tokens": 256,
+            })),
+        );
+        assert!(outcome.events.iter().all(|event| event["type"] != "error"));
+        expect_eq!(state.config().voice.as_deref(), Some("coral"));
+        expect_eq!(state.config().max_output_tokens, Some(256));
     }
 }

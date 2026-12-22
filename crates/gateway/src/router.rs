@@ -14,6 +14,7 @@ use axum::{
 use http_body_util::{BodyStream, StreamBody};
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::Arc;
+use tensorzero_auth::ephemeral::{EphemeralTokenValidator, SharedEphemeralTokenValidator};
 use tensorzero_auth::middleware::TensorzeroAuthMiddlewareStateInner;
 use tensorzero_core::observability::TracerWrapper;
 use tensorzero_core::observability::request_logging::InFlightRequestsData;
@@ -64,6 +65,12 @@ pub fn build_axum_router(
             // header. Other consumers of `tensorzero-auth` may set this to a different
             // header name.
             auth_header: None,
+            // Browsers connect with tokens minted by `POST /v1/realtime/client_secrets`.
+            ephemeral_token_validator: Some(SharedEphemeralTokenValidator::new({
+                let validator: Arc<dyn EphemeralTokenValidator> =
+                    app_state.realtime_token_store.clone();
+                validator
+            })),
         });
         router = router.layer(middleware::from_fn_with_state(
             state,
