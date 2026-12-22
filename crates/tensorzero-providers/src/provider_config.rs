@@ -27,8 +27,8 @@ use tensorzero_inference_types::{
 };
 use tensorzero_stored_config::{
     StoredContentBlockType, StoredCredentialLocation, StoredCredentialLocationOrHardcoded,
-    StoredCredentialLocationWithFallback, StoredEndpointLocation, StoredHostedProviderKind,
-    StoredOpenAIAPIType, StoredProviderConfig,
+    StoredCredentialLocationWithFallback, StoredEndpointLocation, StoredGeminiRealtimeTransport,
+    StoredHostedProviderKind, StoredOpenAIAPIType, StoredProviderConfig,
 };
 use tensorzero_types::ApiType;
 use tensorzero_types::inference_params::InferenceCredentials;
@@ -49,6 +49,7 @@ use crate::providers::aws_sagemaker::AWSSagemakerProvider;
 use crate::providers::aws_sagemaker::build_aws_sagemaker_config;
 #[cfg(any(test, feature = "e2e_tests"))]
 use crate::providers::dummy::DummyProvider;
+use crate::providers::google_ai_studio_gemini::GeminiRealtimeTransport;
 use crate::providers::google_ai_studio_gemini::GoogleAIStudioGeminiProvider;
 use crate::providers::hyperbolic::HyperbolicProvider;
 use crate::providers::openai::{ContentBlockType, OpenAIAPIType};
@@ -60,6 +61,9 @@ use crate::providers::{
     gcp_vertex_gemini::GCPVertexGeminiProvider, groq::GroqProvider, mistral::MistralProvider,
     openai::OpenAIProvider, openrouter::OpenRouterProvider, together::TogetherProvider,
     vllm::VLLMProvider, xai::XAIProvider,
+};
+use tensorzero_inference_types::realtime::{
+    RealtimeInferenceProvider, RealtimeProviderRequest, RealtimeSession,
 };
 
 impl From<StoredHostedProviderKind> for HostedProviderKind {
@@ -76,6 +80,24 @@ impl From<StoredOpenAIAPIType> for OpenAIAPIType {
         match stored {
             StoredOpenAIAPIType::ChatCompletions => Self::ChatCompletions,
             StoredOpenAIAPIType::Responses => Self::Responses,
+        }
+    }
+}
+
+impl From<StoredGeminiRealtimeTransport> for GeminiRealtimeTransport {
+    fn from(stored: StoredGeminiRealtimeTransport) -> Self {
+        match stored {
+            StoredGeminiRealtimeTransport::LiveInteractions => Self::LiveInteractions,
+            StoredGeminiRealtimeTransport::BidiGenerateContent => Self::BidiGenerateContent,
+        }
+    }
+}
+
+impl From<GeminiRealtimeTransport> for StoredGeminiRealtimeTransport {
+    fn from(transport: GeminiRealtimeTransport) -> Self {
+        match transport {
+            GeminiRealtimeTransport::LiveInteractions => Self::LiveInteractions,
+            GeminiRealtimeTransport::BidiGenerateContent => Self::BidiGenerateContent,
         }
     }
 }
@@ -215,9 +237,11 @@ impl TryFrom<StoredProviderConfig> for UninitializedProviderConfig {
             StoredProviderConfig::GoogleAIStudioGemini {
                 model_name,
                 api_key_location,
+                realtime_transport,
             } => Ok(Self::GoogleAIStudioGemini {
                 model_name,
                 api_key_location: api_key_location.map(CredentialLocationWithFallback::from),
+                realtime_transport: realtime_transport.map(GeminiRealtimeTransport::from),
             }),
             StoredProviderConfig::Groq {
                 model_name,
@@ -601,6 +625,9 @@ pub enum UninitializedProviderConfig {
         model_name: String,
         #[ts(type = "string | null")]
         api_key_location: Option<CredentialLocationWithFallback>,
+        /// Delta-AI fork: Gemini Live protocol for realtime sessions
+        /// (`live_interactions`, the default, or `bidi_generate_content`).
+        realtime_transport: Option<GeminiRealtimeTransport>,
     },
     #[strum(serialize = "groq")]
     #[serde(rename = "groq")]
@@ -817,11 +844,13 @@ impl From<&UninitializedProviderConfig> for StoredProviderConfig {
             UninitializedProviderConfig::GoogleAIStudioGemini {
                 model_name,
                 api_key_location,
+                realtime_transport,
             } => StoredProviderConfig::GoogleAIStudioGemini {
                 model_name: model_name.clone(),
                 api_key_location: api_key_location
                     .as_ref()
                     .map(StoredCredentialLocationWithFallback::from),
+                realtime_transport: realtime_transport.map(StoredGeminiRealtimeTransport::from),
             },
             UninitializedProviderConfig::Groq {
                 model_name,
@@ -1226,15 +1255,22 @@ impl UninitializedProviderConfig {
             UninitializedProviderConfig::GoogleAIStudioGemini {
                 model_name,
                 api_key_location,
-            } => ProviderConfig::GoogleAIStudioGemini(GoogleAIStudioGeminiProvider::new(
-                model_name,
-                GoogleAIStudioGeminiKind
-                    .get_defaulted_credential(
-                        api_key_location.as_ref(),
-                        provider_type_default_credentials,
-                    )
-                    .await?,
-            )?),
+                realtime_transport,
+            } => {
+                let provider = GoogleAIStudioGeminiProvider::new(
+                    model_name,
+                    GoogleAIStudioGeminiKind
+                        .get_defaulted_credential(
+                            api_key_location.as_ref(),
+                            provider_type_default_credentials,
+                        )
+                        .await?,
+                )?;
+                ProviderConfig::GoogleAIStudioGemini(match realtime_transport {
+                    Some(transport) => provider.with_realtime_transport(transport),
+                    None => provider,
+                })
+            }
             UninitializedProviderConfig::Groq {
                 model_name,
                 api_key_location,
@@ -1508,6 +1544,34 @@ impl ProviderConfig {
             ProviderConfig::DeepSeek(provider) => Some(provider.model_name()),
             #[cfg(any(test, feature = "e2e_tests"))]
             ProviderConfig::Dummy(provider) => Some(provider.model_name()),
+        }
+    }
+
+    /// Delta-AI fork: whether `connect_realtime` can serve this provider.
+    pub fn supports_realtime(&self) -> bool {
+        matches!(self, ProviderConfig::GoogleAIStudioGemini(_))
+    }
+
+    /// Delta-AI fork: opens a realtime (bidirectional streaming) session with
+    /// this provider. Fails for request/response-only providers.
+    pub async fn connect_realtime(
+        &self,
+        request: RealtimeProviderRequest<'_>,
+        http_client: &TensorzeroHttpClient,
+        dynamic_api_keys: &InferenceCredentials,
+    ) -> Result<RealtimeSession, Error> {
+        match self {
+            ProviderConfig::GoogleAIStudioGemini(provider) => {
+                provider
+                    .connect_realtime(request, http_client, dynamic_api_keys)
+                    .await
+            }
+            _ => Err(Error::new(ErrorDetails::Inference {
+                message: format!(
+                    "Provider type `{}` does not support realtime sessions",
+                    self.provider_type()
+                ),
+            })),
         }
     }
 

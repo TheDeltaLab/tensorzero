@@ -1,0 +1,238 @@
+// Modified by Delta-AI under Apache 2.0
+//! End-to-end tests for the OpenAI Realtime endpoint (`GET /v1/realtime`).
+//!
+//! Two layers:
+//! - The HTTP / routing checks run against an in-process gateway with a small
+//!   self-contained config, so they never reach an upstream provider.
+//! - The live turn tests connect to a running gateway (the shared e2e gateway,
+//!   or an in-process one) and only run when `GOOGLE_AI_STUDIO_API_KEY` is set.
+
+#![expect(clippy::print_stdout)]
+
+use std::time::Duration;
+
+use futures::{SinkExt, Stream, StreamExt};
+use googletest::prelude::*;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::common::get_gateway_endpoint;
+use tensorzero_core::utils::gateway::start_openai_compatible_gateway;
+
+/// A gateway config that only needs an environment variable for the Google key
+/// (never verified at load time) and has a dummy model for the
+/// "does not support realtime" branch.
+const REALTIME_TEST_CONFIG: &str = r#"
+[models."gemini-live-1"]
+routing = ["google_ai_studio_gemini"]
+
+[models."gemini-live-1".providers.google_ai_studio_gemini]
+type = "google_ai_studio_gemini"
+model_name = "gemini-live-1"
+api_key_location = "env::GOOGLE_AI_STUDIO_API_KEY"
+
+[models.echo]
+routing = ["dummy"]
+
+[models.echo.providers.dummy]
+type = "dummy"
+model_name = "echo"
+
+[gateway.observability]
+enabled = false
+"#;
+
+/// Starts an in-process gateway that serves the OpenAI-compatible routes
+/// (`/v1/realtime` included) and returns its base URL.
+async fn start_realtime_gateway() -> (String, tensorzero_core::utils::gateway::ShutdownHandle) {
+    let config = NamedTempFile::new().expect("temp config");
+    std::fs::write(config.path(), REALTIME_TEST_CONFIG).expect("write temp config");
+    let (addr, shutdown) = start_openai_compatible_gateway(
+        Some(config.path().to_string_lossy().to_string()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("in-process gateway should start");
+    (format!("http://{addr}"), shutdown)
+}
+
+fn ws_url(http_base: &str, query: &str) -> String {
+    format!(
+        "{}/v1/realtime?{query}",
+        http_base.replace("http://", "ws://")
+    )
+}
+
+/// Reads the next server event of `event_type`, skipping everything else.
+async fn wait_for_event<S>(stream: &mut S, event_type: &str, timeout: Duration) -> Value
+where
+    S: Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for `{event_type}`"))
+            .expect("websocket closed while waiting")
+            .expect("websocket frame error");
+        if let Message::Close(frame) = &frame {
+            panic!("websocket closed before `{event_type}`: {frame:?}");
+        }
+        let Message::Text(text) = &frame else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).expect("server sends JSON");
+        if value["type"] == event_type {
+            return value;
+        }
+    }
+}
+
+#[gtest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_realtime_preflight_rejections() {
+    let (base, _shutdown) = start_realtime_gateway().await;
+    let client = reqwest::Client::new();
+
+    let cases = [
+        ("/v1/realtime", StatusCode::BAD_REQUEST, "invalid_request"),
+        (
+            "/v1/realtime?model=does-not-exist",
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+        ),
+        (
+            "/v1/realtime?model=tensorzero%3A%3Afunction_name%3A%3Afoo",
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "/v1/realtime?model=echo",
+            StatusCode::BAD_REQUEST,
+            "model_not_supported",
+        ),
+        (
+            "/openai/v1/realtime?model=echo",
+            StatusCode::BAD_REQUEST,
+            "model_not_supported",
+        ),
+    ];
+    for (path, expected_status, expected_code) in cases {
+        let response = client
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .expect("request should be sent");
+        expect_eq!(response.status(), expected_status, "status for {path}");
+        let body: Value = response.json().await.expect("error body is JSON");
+        expect_eq!(body["error"]["code"], expected_code, "code for {path}");
+        expect_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+    }
+}
+
+#[gtest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_realtime_session_created_and_validation() {
+    let (base, _shutdown) = start_realtime_gateway().await;
+    let (mut socket, _response) =
+        tokio_tungstenite::connect_async(ws_url(&base, "model=gemini-live-1"))
+            .await
+            .expect("websocket should connect");
+
+    let created = wait_for_event(&mut socket, "session.created", Duration::from_secs(10)).await;
+    expect_eq!(created["session"]["type"], "realtime");
+    expect_eq!(created["session"]["model"], "gemini-live-1");
+    let conversation =
+        wait_for_event(&mut socket, "conversation.created", Duration::from_secs(10)).await;
+    assert!(
+        conversation["conversation"]["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("conv_"))
+    );
+
+    // Malformed frames come back as error events and keep the session open.
+    socket
+        .send(Message::text("not json"))
+        .await
+        .expect("send malformed frame");
+    let error = wait_for_event(&mut socket, "error", Duration::from_secs(10)).await;
+    expect_eq!(error["error"]["code"], "invalid_event");
+
+    // g711 is rejected while the session stays usable.
+    socket
+        .send(Message::text(
+            json!({"type": "session.update", "session": {"audio": {"input": {"format": {"type": "audio/pcmu"}}}}})
+                .to_string(),
+        ))
+        .await
+        .expect("send session.update");
+    let error = wait_for_event(&mut socket, "error", Duration::from_secs(10)).await;
+    expect_eq!(error["error"]["code"], "unsupported_audio_format");
+
+    socket.close(None).await.expect("close");
+}
+
+/// A live text turn through the real upstream. Only runs when the Google AI
+/// Studio key is available to the gateway process.
+#[gtest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_realtime_live_text_turn() {
+    if std::env::var("GOOGLE_AI_STUDIO_API_KEY").is_err() {
+        println!("skipping: GOOGLE_AI_STUDIO_API_KEY is not set");
+        return;
+    }
+    let url = get_gateway_endpoint("/v1/realtime?model=gemini-live-1")
+        .to_string()
+        .replace("http://", "ws://");
+    let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("websocket should connect");
+    let _created = wait_for_event(&mut socket, "session.created", Duration::from_secs(10)).await;
+
+    socket
+        .send(Message::text(
+            json!({"type": "session.update", "session": {"instructions": "Answer in one short word.", "output_modalities": ["text"]}})
+                .to_string(),
+        ))
+        .await
+        .expect("send session.update");
+    let _updated = wait_for_event(&mut socket, "session.updated", Duration::from_secs(30)).await;
+
+    socket
+        .send(Message::text(
+            json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say pong"}]}})
+                .to_string(),
+        ))
+        .await
+        .expect("send item");
+    socket
+        .send(Message::text(
+            json!({"type": "response.create"}).to_string(),
+        ))
+        .await
+        .expect("send response.create");
+
+    let done = wait_for_event(&mut socket, "response.done", Duration::from_secs(60)).await;
+    expect_eq!(done["response"]["status"], "completed");
+    assert!(
+        done["response"]["usage"]["input_tokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(
+        done["response"]["usage"]["output_tokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    socket.close(None).await.expect("close");
+}

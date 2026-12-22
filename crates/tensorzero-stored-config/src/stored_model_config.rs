@@ -104,6 +104,10 @@ pub enum StoredProviderConfig {
     GoogleAIStudioGemini {
         model_name: String,
         api_key_location: Option<StoredCredentialLocationWithFallback>,
+        /// Delta-AI fork: which Gemini Live protocol carries realtime
+        /// (`/v1/realtime`) sessions. Defaults to Live Interactions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        realtime_transport: Option<StoredGeminiRealtimeTransport>,
     },
     #[serde(rename = "groq")]
     Groq {
@@ -196,6 +200,17 @@ pub enum StoredHostedProviderKind {
 pub enum StoredOpenAIAPIType {
     ChatCompletions,
     Responses,
+}
+
+/// Delta-AI fork: Gemini Live protocol used for realtime sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredGeminiRealtimeTransport {
+    /// Live Interactions API (v1beta preview): REST create + WebSocket.
+    #[default]
+    LiveInteractions,
+    /// `BidiGenerateContent` WebSocket (GA).
+    BidiGenerateContent,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

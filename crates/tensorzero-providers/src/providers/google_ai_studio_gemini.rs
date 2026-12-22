@@ -51,6 +51,10 @@ use tensorzero_types::{ToolCall, ToolChoice};
 use super::gcp_vertex_gemini::process_jsonschema_for_gcp_vertex_gemini;
 use super::helpers::{convert_stream_error, inject_extra_request_data_and_send};
 
+// Delta-AI fork: Gemini Live realtime transports.
+pub mod realtime;
+pub use realtime::GeminiRealtimeTransport;
+
 const PROVIDER_NAME: &str = "Google AI Studio Gemini";
 pub const PROVIDER_TYPE: &str = "google_ai_studio_gemini";
 
@@ -64,6 +68,10 @@ pub struct GoogleAIStudioGeminiProvider {
     streaming_request_url: Url,
     #[serde(skip)]
     credentials: GoogleAIStudioCredentials,
+    /// Delta-AI fork: which Gemini Live protocol carries realtime sessions.
+    #[serde(skip)]
+    #[ts(skip)]
+    realtime_transport: realtime::GeminiRealtimeTransport,
 }
 
 impl GoogleAIStudioGeminiProvider {
@@ -89,11 +97,18 @@ impl GoogleAIStudioGeminiProvider {
             request_url,
             streaming_request_url,
             credentials,
+            realtime_transport: realtime::GeminiRealtimeTransport::default(),
         })
     }
 
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    /// Builder-style override of the Gemini Live protocol used for realtime sessions.
+    pub fn with_realtime_transport(mut self, transport: realtime::GeminiRealtimeTransport) -> Self {
+        self.realtime_transport = transport;
+        self
     }
 }
 

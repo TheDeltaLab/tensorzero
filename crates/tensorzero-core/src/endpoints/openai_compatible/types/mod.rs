@@ -9,6 +9,7 @@ pub mod chat_completions;
 pub mod completions;
 pub mod embeddings;
 pub mod input_files;
+pub mod realtime;
 pub mod responses;
 pub mod streaming;
 pub mod tool;
