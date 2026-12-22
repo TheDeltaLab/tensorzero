@@ -45,6 +45,7 @@ use crate::db::rate_limiting::DisabledRateLimitQueries;
 use crate::db::valkey::ValkeyConnectionInfo;
 use crate::endpoints;
 use crate::endpoints::openai_compatible::RouterExt;
+use crate::endpoints::openai_compatible::realtime_tokens::RealtimeTokenStore;
 use crate::error::{DelayedError, Error, ErrorDetails};
 use crate::howdy::{get_deployment_id, setup_howdy};
 use crate::http::TensorzeroHttpClient;
@@ -239,6 +240,8 @@ pub struct AppStateData {
     pub deferred_tasks: TaskTracker,
     /// Optional cache for TensorZero API key authentication
     pub auth_cache: Option<Cache<String, AuthResult>>,
+    /// Issues and validates ephemeral tokens for browser Realtime sessions.
+    pub realtime_token_store: Arc<RealtimeTokenStore>,
     /// Optional cache for historical config snapshots loaded from ClickHouse
     pub config_snapshot_cache: Option<Cache<SnapshotHash, Arc<Config>>>,
     /// Optional durable task spawning client for the async inference API,
@@ -277,6 +280,8 @@ pub struct SwappableAppStateData {
     pub deferred_tasks: TaskTracker,
     /// Optional cache for TensorZero API key authentication
     pub auth_cache: Option<Cache<String, AuthResult>>,
+    /// Issues and validates ephemeral tokens for browser Realtime sessions.
+    pub realtime_token_store: Arc<RealtimeTokenStore>,
     /// Optional cache for historical config snapshots loaded from ClickHouse
     pub config_snapshot_cache: Option<Cache<SnapshotHash, Arc<Config>>>,
     /// Optional durable task spawning client for the async inference API,
@@ -418,6 +423,7 @@ impl SwappableAppStateData {
             cache_manager: live_state.cache_manager.clone(),
             deferred_tasks: self.deferred_tasks.clone(),
             auth_cache: self.auth_cache.clone(),
+            realtime_token_store: self.realtime_token_store.clone(),
             config_snapshot_cache: self.config_snapshot_cache.clone(),
             async_inference_spawn_client: self.async_inference_spawn_client.clone(),
             deployment_id: self.deployment_id.clone(),
@@ -613,6 +619,9 @@ impl GatewayHandle {
                 }),
                 deferred_tasks,
                 auth_cache,
+                realtime_token_store: Arc::new(RealtimeTokenStore::new(
+                    ValkeyConnectionInfo::Disabled,
+                )),
                 config_snapshot_cache: None,
                 async_inference_spawn_client: None,
                 deployment_id: None,
@@ -728,6 +737,8 @@ impl GatewayHandle {
             }));
         }
 
+        let realtime_token_store =
+            Arc::new(RealtimeTokenStore::new(valkey_connection_info.clone()));
         let live_state = Arc::new(ArcSwap::from_pointee(LiveState {
             config: config.clone(),
             runtime_overlay,
@@ -772,6 +783,7 @@ impl GatewayHandle {
                 }),
                 deferred_tasks,
                 auth_cache,
+                realtime_token_store,
                 config_snapshot_cache,
                 async_inference_spawn_client,
                 deployment_id,
@@ -814,6 +826,7 @@ impl SwappableAppStateData {
             }),
             deferred_tasks: TaskTracker::new(),
             auth_cache: None,
+            realtime_token_store: Arc::new(RealtimeTokenStore::new(ValkeyConnectionInfo::Disabled)),
             config_snapshot_cache: None,
             async_inference_spawn_client: None,
             deployment_id: None,
@@ -895,6 +908,8 @@ impl AppStateData {
             primary_datastore,
         )
         .map_err(|e| e.log())?;
+        let realtime_token_store =
+            Arc::new(RealtimeTokenStore::new(valkey_connection_info.clone()));
         Ok(Self {
             config,
             runtime_overlay,
@@ -906,6 +921,7 @@ impl AppStateData {
             clickhouse_connection_info,
             postgres_connection_info,
             auth_cache: None,
+            realtime_token_store,
             config_snapshot_cache: None,
             async_inference_spawn_client: None,
             deployment_id: None,

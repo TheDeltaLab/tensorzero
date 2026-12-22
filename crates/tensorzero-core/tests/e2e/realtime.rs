@@ -17,6 +17,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::common::get_gateway_endpoint;
 use tensorzero_core::utils::gateway::start_openai_compatible_gateway;
@@ -235,4 +236,170 @@ async fn test_realtime_live_text_turn() {
             .is_some_and(|n| n > 0)
     );
     socket.close(None).await.expect("close");
+}
+
+#[gtest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_realtime_client_secrets_issues_a_token() {
+    let (base, _shutdown) = start_realtime_gateway().await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/v1/realtime/client_secrets"))
+        .json(&json!({
+            "session": {
+                "type": "realtime",
+                "model": "gemini-live-1",
+                "instructions": "Be terse.",
+                "output_modalities": ["text"],
+            },
+            "expires_after": {"anchor": "created_at", "seconds": 120},
+        }))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("token response is JSON");
+    let token = body["value"].as_str().expect("token has a value");
+    assert!(token.starts_with("ek_"));
+    let expires_at = body["expires_at"].as_i64().expect("expires_at is a number");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs() as i64;
+    assert!((expires_at - now - 120).abs() <= 5);
+    expect_eq!(body["session"]["model"], "gemini-live-1");
+    expect_eq!(body["session"]["instructions"], "Be terse.");
+    expect_eq!(body["session"]["output_modalities"], json!(["text"]));
+    expect_eq!(body["session"]["expires_at"], expires_at);
+
+    // The `/openai/v1` alias mints tokens too, with the default lifetime.
+    let response = client
+        .post(format!("{base}/openai/v1/realtime/client_secrets"))
+        .json(&json!({"session": {"model": "gemini-live-1"}}))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("token response is JSON");
+    let default_expires_at = body["expires_at"].as_i64().expect("expires_at is a number");
+    assert!((default_expires_at - now - 1800).abs() <= 5);
+
+    // Unknown models and models without a realtime provider are rejected.
+    let response = client
+        .post(format!("{base}/v1/realtime/client_secrets"))
+        .json(&json!({"session": {"model": "does-not-exist"}}))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = client
+        .post(format!("{base}/v1/realtime/client_secrets"))
+        .json(&json!({"session": {"model": "echo"}}))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.expect("error body is JSON");
+    expect_eq!(body["error"]["code"], "model_not_supported");
+
+    // Out-of-range lifetimes and missing fields are bad requests.
+    let response = client
+        .post(format!("{base}/v1/realtime/client_secrets"))
+        .json(&json!({"session": {"model": "gemini-live-1"}, "expires_after": {"seconds": 1}}))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = client
+        .post(format!("{base}/v1/realtime/client_secrets"))
+        .json(&json!({"expires_after": {"seconds": 60}}))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// With gateway auth disabled the auth middleware never runs, but an ephemeral
+/// token presented on the WebSocket must still be validated and its locked
+/// session applied.
+#[gtest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_realtime_ephemeral_token_works_without_auth_middleware() {
+    let (base, _shutdown) = start_realtime_gateway().await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/v1/realtime/client_secrets"))
+        .json(&json!({
+            "session": {
+                "type": "realtime",
+                "model": "gemini-live-1",
+                "instructions": "Token instructions.",
+                "output_modalities": ["text"],
+            },
+        }))
+        .send()
+        .await
+        .expect("request should be sent");
+    expect_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("token response is JSON");
+    let token = body["value"]
+        .as_str()
+        .expect("token has a value")
+        .to_string();
+
+    // Connect with the token as the subprotocol, like a browser would.
+    let mut request = ws_url(&base, "model=gemini-live-1")
+        .into_client_request()
+        .expect("client request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("realtime, openai-insecure-api-key.{token}")
+            .parse()
+            .expect("header value"),
+    );
+    let (mut socket, upgrade) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("websocket should connect");
+    expect_eq!(
+        upgrade
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("realtime"),
+        "server prefers the plain realtime subprotocol over echoing the token"
+    );
+    let created = wait_for_event(&mut socket, "session.created", Duration::from_secs(10)).await;
+    expect_eq!(created["session"]["instructions"], "Token instructions.");
+    expect_eq!(created["session"]["output_modalities"], json!(["text"]));
+
+    // Locked fields cannot be overridden.
+    socket
+        .send(Message::text(
+            json!({"type": "session.update", "session": {"instructions": "hijack"}}).to_string(),
+        ))
+        .await
+        .expect("send session.update");
+    let error = wait_for_event(&mut socket, "error", Duration::from_secs(10)).await;
+    expect_eq!(error["error"]["code"], "locked_session_field");
+    socket.close(None).await.expect("close");
+
+    // An unknown token is rejected before the upgrade.
+    let mut request = ws_url(&base, "model=gemini-live-1")
+        .into_client_request()
+        .expect("client request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        "realtime, openai-insecure-api-key.ek_unknown"
+            .parse()
+            .expect("header value"),
+    );
+    let error = tokio_tungstenite::connect_async(request)
+        .await
+        .expect_err("bad token should be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("401") || message.contains("Unauthorized"),
+        "unexpected rejection: {message}"
+    );
 }

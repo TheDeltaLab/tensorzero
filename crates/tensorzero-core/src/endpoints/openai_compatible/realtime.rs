@@ -43,6 +43,7 @@ use crate::db::inferences::InferenceQueries;
 use crate::db::model_inferences::ModelInferenceQueries;
 use crate::db::postgres::PostgresConnectionInfo;
 use crate::endpoints::inference::{InferenceClients, InferenceParams};
+use crate::endpoints::openai_compatible::realtime_tokens::check_token_model;
 use crate::endpoints::openai_compatible::types::realtime::{
     REALTIME_ENDPOINT_TAG, RealtimeSessionState, RealtimeTurnRecord, realtime_error_event,
 };
@@ -60,6 +61,10 @@ use crate::observability_tags::{
 };
 use crate::rate_limiting::{RateLimitingManager, ScopeInfo};
 use crate::utils::gateway::AppState;
+use tensorzero_auth::ephemeral::{
+    EPHEMERAL_TOKEN_PROTOCOL_PREFIX, EphemeralTokenError, EphemeralTokenValidator,
+    RealtimeEphemeralAuth, RequestRealtimeEphemeralAuth,
+};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 use tensorzero_inference_types::realtime::{
     RealtimeClientMessage, RealtimeProviderEvent, RealtimeProviderEventStream,
@@ -91,9 +96,27 @@ struct RealtimeContext {
     primary_datastore: PrimaryDatastore,
     shutdown_token: CancellationToken,
     api_key_ext: Option<Extension<RequestApiKeyExtension>>,
+    /// Set when the browser authenticated with an ephemeral token instead of an
+    /// API key; the token's issuer is tagged as the API key.
+    ephemeral_auth: Option<RealtimeEphemeralAuth>,
     model_name: Arc<str>,
     /// One episode per WebSocket connection.
     episode_id: Uuid,
+}
+
+impl RealtimeContext {
+    /// The API key public ID to tag rows with: the request's own key, or the key
+    /// that minted the ephemeral token this connection authenticated with.
+    fn api_key_public_id(&self) -> Option<String> {
+        self.api_key_ext
+            .as_ref()
+            .map(|ext| ext.0.api_key.get_public_id().to_string())
+            .or_else(|| {
+                self.ephemeral_auth
+                    .as_ref()
+                    .and_then(|auth| auth.issued_by_public_id.clone())
+            })
+    }
 }
 
 /// A handler for the OpenAI Realtime endpoint. The model is resolved before the
@@ -142,6 +165,47 @@ pub async fn realtime_handler(
             &format!("The model `{model_name}` has no provider that supports realtime sessions"),
         );
     }
+    // The auth middleware validates ephemeral tokens when gateway auth is on;
+    // with auth off it never runs, so validate the token here as well. Either
+    // way the token's session and model binding apply to the connection.
+    // A request authenticated with a standard API key is never re-routed to the
+    // ephemeral path, matching the middleware's precedence.
+    let ephemeral_auth = match parts
+        .extensions
+        .get::<RequestRealtimeEphemeralAuth>()
+        .map(|ext| ext.0.clone())
+    {
+        Some(auth) => Some(auth),
+        None if api_key_ext.is_none() => match ephemeral_token_from_headers(&parts.headers) {
+            Some(token) => match state.realtime_token_store.validate(token).await {
+                Ok(auth) => Some(auth),
+                Err(EphemeralTokenError::Invalid) => {
+                    return openai_error_with_param(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid_ephemeral_token",
+                        "The provided ephemeral token is invalid or expired",
+                        None,
+                    );
+                }
+                Err(EphemeralTokenError::Unavailable(detail)) => {
+                    tracing::error!(%detail, "Ephemeral token validation failed");
+                    return openai_error_with_param(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ephemeral_token_unavailable",
+                        "Ephemeral token validation is temporarily unavailable",
+                        None,
+                    );
+                }
+            },
+            None => None,
+        },
+        None => None,
+    };
+    if let Some(auth) = &ephemeral_auth
+        && let Err(message) = check_token_model(auth, &model_name)
+    {
+        return openai_error(StatusCode::FORBIDDEN, "token_model_mismatch", &message);
+    }
     tracing::Span::current().record("model_name", model_name.as_str());
 
     let ctx = RealtimeContext {
@@ -155,15 +219,20 @@ pub async fn realtime_handler(
         primary_datastore: state.primary_datastore,
         shutdown_token: state.shutdown_token.clone(),
         api_key_ext,
+        ephemeral_auth,
         model_name: Arc::from(model_name.as_str()),
         episode_id: Uuid::now_v7(),
     };
+    // Prefer echoing plain `realtime` so the token-bearing subprotocol is never
+    // reflected into the 101 response headers; fall back to it only when the
+    // client offered nothing else.
+    let protocols = offered_subprotocols(&parts.headers);
     let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
     };
     upgrade
-        .protocols([REALTIME_ENDPOINT])
+        .protocols(protocols)
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(|socket| run_session(socket, ctx))
@@ -195,18 +264,65 @@ pub(super) fn resolve_model(query: Option<&str>) -> Result<String, String> {
 
 /// An error body in the OpenAI shape, for failures before the upgrade.
 pub(super) fn openai_error(status: StatusCode, code: &str, message: &str) -> Response {
+    openai_error_with_param(status, code, message, Some("model"))
+}
+
+/// Like [`openai_error`], with an explicit `param`.
+pub(super) fn openai_error_with_param(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    param: Option<&str>,
+) -> Response {
     (
         status,
         Json(serde_json::json!({
             "error": {
                 "message": message,
                 "type": "invalid_request_error",
-                "param": "model",
+                "param": param,
                 "code": code,
             }
         })),
     )
         .into_response()
+}
+
+/// The ephemeral token presented on a realtime WebSocket request (if any):
+/// `openai-insecure-api-key.<token>` subprotocol or `Authorization: Bearer ek_…`.
+/// A request carrying a standard `Authorization` header is not ephemeral.
+fn ephemeral_token_from_headers(headers: &axum::http::HeaderMap) -> Option<&str> {
+    if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
+        return value
+            .to_str()
+            .ok()
+            .and_then(tensorzero_auth::ephemeral::token_from_bearer);
+    }
+    headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(tensorzero_auth::ephemeral::token_from_protocols)
+}
+
+/// Subprotocols to negotiate, in order: plain `realtime` first, then (only if the
+/// client offered nothing else) the credential-bearing subprotocol.
+fn offered_subprotocols(headers: &axum::http::HeaderMap) -> Vec<String> {
+    let offered: Vec<&str> = headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    if offered.contains(&REALTIME_ENDPOINT) {
+        return vec![REALTIME_ENDPOINT.to_string()];
+    }
+    offered
+        .into_iter()
+        .filter(|protocol| protocol.starts_with(EPHEMERAL_TOKEN_PROTOCOL_PREFIX))
+        .map(str::to_string)
+        .collect()
 }
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<RealtimeModelResponse, Error>> + Send>>;
@@ -253,7 +369,10 @@ async fn run_session(socket: WebSocket, ctx: RealtimeContext) {
 
 async fn run_session_inner(socket: WebSocket, ctx: RealtimeContext) {
     let (sink, mut stream) = socket.split();
-    let state = RealtimeSessionState::new(&ctx.model_name);
+    let mut state = RealtimeSessionState::new(&ctx.model_name);
+    if let Some(auth) = &ctx.ephemeral_auth {
+        state.apply_locked_session(&auth.session);
+    }
     tracing::Span::current().record("session_id", state.session_id());
     let mut session = LiveSession {
         ctx,
@@ -372,7 +491,10 @@ async fn connect_upstream(
         rate_limiting_manager: ctx.rate_limiting_manager.clone(),
         otlp_config: ctx.config.gateway.export.otlp.clone().unwrap_or_default(),
         deferred_tasks: ctx.deferred_tasks.clone(),
-        scope_info: ScopeInfo::new(tags, ctx.api_key_ext.clone()),
+        scope_info: ScopeInfo {
+            tags,
+            api_key_public_id: ctx.api_key_public_id().map(Arc::from),
+        },
         relay: ctx.config.gateway.relay.clone(),
         include_raw_usage: false,
         include_raw_response: false,
@@ -643,11 +765,8 @@ impl LiveSession {
         .increment(1);
         TENSORZERO_INFERENCES_TOTAL.fetch_add(1, Ordering::Relaxed);
         let mut tags = HashMap::new();
-        if let Some(api_key_ext) = &self.ctx.api_key_ext {
-            tags.insert(
-                API_KEY_PUBLIC_ID_TAG.to_string(),
-                api_key_ext.0.api_key.get_public_id().into(),
-            );
+        if let Some(public_id) = self.ctx.api_key_public_id() {
+            tags.insert(API_KEY_PUBLIC_ID_TAG.to_string(), public_id);
         }
         tags.insert(
             REALTIME_ENDPOINT_TAG.to_string(),
@@ -956,4 +1075,72 @@ async fn write_realtime_turn(
     database.insert_model_inferences(&[model_inference]).await?;
     database.insert_chat_inferences(&[chat_inference]).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue};
+    use googletest::prelude::*;
+
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[gtest]
+    fn ephemeral_token_ignores_requests_with_a_standard_authorization_header() {
+        let with_key = headers(&[
+            (
+                "authorization",
+                "Bearer sk-t0-aaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            ("sec-websocket-protocol", "openai-insecure-api-key.ek_abc"),
+        ]);
+        expect_eq!(ephemeral_token_from_headers(&with_key), None);
+
+        let with_bearer_token = headers(&[("authorization", "Bearer ek_abc")]);
+        expect_eq!(
+            ephemeral_token_from_headers(&with_bearer_token),
+            Some("ek_abc")
+        );
+
+        let with_subprotocol = headers(&[(
+            "sec-websocket-protocol",
+            "realtime, openai-insecure-api-key.ek_abc",
+        )]);
+        expect_eq!(
+            ephemeral_token_from_headers(&with_subprotocol),
+            Some("ek_abc")
+        );
+    }
+
+    #[gtest]
+    fn offered_subprotocols_prefer_plain_realtime_over_the_token_protocol() {
+        let both = headers(&[(
+            "sec-websocket-protocol",
+            "openai-insecure-api-key.ek_abc, realtime",
+        )]);
+        expect_eq!(offered_subprotocols(&both), vec!["realtime".to_string()]);
+
+        // Only the token subprotocol: echo it, since the browser offered nothing else.
+        let only_token = headers(&[("sec-websocket-protocol", "openai-insecure-api-key.ek_abc")]);
+        expect_eq!(
+            offered_subprotocols(&only_token),
+            vec!["openai-insecure-api-key.ek_abc".to_string()]
+        );
+
+        let split = headers(&[
+            ("sec-websocket-protocol", "realtime"),
+            ("sec-websocket-protocol", "openai-insecure-api-key.ek_abc"),
+        ]);
+        expect_eq!(offered_subprotocols(&split), vec!["realtime".to_string()]);
+    }
 }

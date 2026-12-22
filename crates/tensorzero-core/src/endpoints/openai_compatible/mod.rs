@@ -16,6 +16,7 @@ pub mod error;
 mod image_generations;
 pub mod infer;
 pub mod realtime;
+pub mod realtime_tokens;
 pub mod rerank;
 pub mod responses;
 pub mod stream_aggregator;
@@ -35,6 +36,7 @@ use completions::completions_handler;
 use embeddings::embeddings_handler;
 use image_generations::image_generations_handler;
 use realtime::realtime_handler;
+use realtime_tokens::client_secrets_handler;
 use rerank::rerank_handler;
 use responses::responses_handler;
 use systemone::systemone_handler;
@@ -86,6 +88,12 @@ pub fn build_openai_compatible_routes() -> RouteHandlers {
             // OpenAI Realtime API (WebSocket); the model must support realtime sessions
             ("/openai/v1/realtime", get(realtime_handler)),
             ("/v1/realtime", get(realtime_handler)),
+            // Mint a short-lived token for browser Realtime sessions.
+            (
+                "/openai/v1/realtime/client_secrets",
+                post(client_secrets_handler),
+            ),
+            ("/v1/realtime/client_secrets", post(client_secrets_handler)),
             ("/openai/v1/rerank", post(rerank_handler)),
             ("/v1/rerank", post(rerank_handler)),
             (
@@ -173,6 +181,8 @@ mod tests {
             "/v1/responses",
             "/openai/v1/realtime",
             "/v1/realtime",
+            "/openai/v1/realtime/client_secrets",
+            "/v1/realtime/client_secrets",
             "/openai/v1/rerank",
             "/v1/rerank",
             "/openai/v1/reranks",

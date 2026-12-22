@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 use tracing::{Instrument, field::Empty};
 
 use crate::{
+    ephemeral::{
+        RealtimeEphemeralAuth, RequestRealtimeEphemeralAuth, SharedEphemeralTokenValidator,
+        token_from_bearer, token_from_protocols,
+    },
     key::{TensorZeroApiKey, TensorZeroAuthError},
     postgres::{AuthResult, KeyInfo},
 };
@@ -87,6 +91,59 @@ pub struct TensorzeroAuthMiddlewareStateInner {
     /// The value must be prefixed with `Bearer ` if the header is `Authorization`
     /// or `Proxy-Authorization`.
     pub auth_header: Option<HeaderName>,
+    /// Validator for ephemeral Realtime tokens (`ek_...`) presented by browsers
+    /// on the realtime WebSocket routes. `None` rejects them (no store to check).
+    pub ephemeral_token_validator: Option<SharedEphemeralTokenValidator>,
+}
+
+/// Real-time WebSocket routes that accept an ephemeral token instead of an API key.
+fn is_realtime_route(matched_path: Option<&str>, base_path: Option<&str>) -> bool {
+    let Some(path) = matched_path else {
+        return false;
+    };
+    let path = match base_path {
+        Some(base) => match path.strip_prefix(base) {
+            Some(rest) => rest,
+            None => return false,
+        },
+        None => path,
+    };
+    matches!(path, "/openai/v1/realtime" | "/v1/realtime")
+}
+
+/// Reads an ephemeral token from the WebSocket subprotocol
+/// (`openai-insecure-api-key.<token>`) or an `Authorization: Bearer ek_...` header.
+/// Only considered when no standard API key header is present: a request that
+/// carries an API key always authenticates with it.
+fn extract_ephemeral_token<'a>(
+    headers: &'a http::HeaderMap,
+    auth_header: Option<&HeaderName>,
+) -> Option<&'a str> {
+    let standard_header = auth_header.unwrap_or(&http::header::AUTHORIZATION);
+    if let Some(value) = headers.get(standard_header) {
+        // A standard credential always takes precedence over subprotocols; only a
+        // Bearer `ek_` token is ephemeral.
+        if standard_header == http::header::AUTHORIZATION
+            || standard_header == http::header::PROXY_AUTHORIZATION
+        {
+            return value.to_str().ok().and_then(token_from_bearer);
+        }
+        return None;
+    }
+    // `extract_raw_api_key` falls back to `x-api-key` when no header is configured;
+    // that is a standard API key too.
+    if auth_header.is_none() && headers.contains_key("x-api-key") {
+        return None;
+    }
+    // `Sec-WebSocket-Protocol` may be split over several header lines.
+    for value in headers.get_all(http::header::SEC_WEBSOCKET_PROTOCOL) {
+        if let Ok(protocols) = value.to_str()
+            && let Some(token) = token_from_protocols(protocols)
+        {
+            return Some(token);
+        }
+    }
+    None
 }
 
 #[axum::debug_middleware]
@@ -96,14 +153,45 @@ pub async fn tensorzero_auth_middleware(
     next: Next,
 ) -> Response {
     let state = &*state.0;
-    let route = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(MatchedPath::as_str);
+    let matched_path = request.extensions().get::<MatchedPath>().cloned();
+    let route = matched_path.as_ref().map(MatchedPath::as_str);
     if let Some(route) = route
         && state.unauthenticated_routes.contains(&route)
     {
         return next.run(request).await;
+    }
+    // Browsers present an ephemeral token (minted by `POST /v1/realtime/client_secrets`)
+    // on the realtime WebSocket routes instead of an API key.
+    if is_realtime_route(route, state.base_path.as_deref())
+        && let Some(token) = extract_ephemeral_token(request.headers(), state.auth_header.as_ref())
+    {
+        return match validate_ephemeral_token(state, token).await {
+            Ok(auth) => {
+                request
+                    .extensions_mut()
+                    .insert(RequestRealtimeEphemeralAuth(auth));
+                next.run(request).await
+            }
+            Err(ephemeral_error) => {
+                // The store may report internal connection details: log them here
+                // and give the browser only a generic message.
+                let (status, message) = match &ephemeral_error {
+                    crate::ephemeral::EphemeralTokenError::Invalid => (
+                        StatusCode::UNAUTHORIZED,
+                        "TensorZero authentication error: The provided ephemeral token is invalid or expired".to_string(),
+                    ),
+                    crate::ephemeral::EphemeralTokenError::Unavailable(detail) => {
+                        tracing::error!(%detail, "Ephemeral token validation failed");
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "TensorZero authentication error: ephemeral token validation is temporarily unavailable".to_string(),
+                        )
+                    }
+                };
+                let body = build_error_response_body(&message, true, None);
+                (status, Json(body)).into_response()
+            }
+        };
     }
     let headers = request.headers();
 
@@ -249,6 +337,16 @@ pub async fn tensorzero_auth_middleware(
     }
 }
 
+async fn validate_ephemeral_token(
+    state: &TensorzeroAuthMiddlewareStateInner,
+    token: &str,
+) -> Result<RealtimeEphemeralAuth, crate::ephemeral::EphemeralTokenError> {
+    let Some(validator) = &state.ephemeral_token_validator else {
+        return Err(crate::ephemeral::EphemeralTokenError::Invalid);
+    };
+    validator.0.validate(token).await
+}
+
 /// Reads the API key from the configured request header.
 /// When `auth_header` is `None` or `Authorization`, the value must start with `Bearer `
 /// and the prefix is stripped. For any other header, the raw value is returned as-is.
@@ -374,5 +472,83 @@ mod tests {
         let headers = headers_with(HeaderName::from_static("x-api-key"), "sk-syn-v1-key");
         let result = extract_raw_api_key(&headers, None).expect("should succeed");
         assert_that!(result, eq("sk-syn-v1-key"));
+    }
+
+    #[gtest]
+    fn ephemeral_tokens_come_from_the_subprotocol_or_a_bearer_ek_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("realtime, openai-insecure-api-key.ek_abc"),
+        );
+        expect_eq!(extract_ephemeral_token(&headers, None), Some("ek_abc"));
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("realtime"),
+        );
+        headers.append(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("openai-insecure-api-key.ek_split"),
+        );
+        expect_eq!(extract_ephemeral_token(&headers, None), Some("ek_split"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer ek_bearer"),
+        );
+        expect_eq!(extract_ephemeral_token(&headers, None), Some("ek_bearer"));
+    }
+
+    #[gtest]
+    fn a_standard_api_key_takes_precedence_over_ephemeral_credentials() {
+        // A request carrying an API key must not be diverted to the ephemeral path.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static(
+                "Bearer sk-t0-aaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+        );
+        headers.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("openai-insecure-api-key.ek_abc"),
+        );
+        expect_eq!(extract_ephemeral_token(&headers, None), None);
+
+        // Subprotocol values that are not `ek_` tokens are ignored.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("openai-insecure-api-key.sk-t0-not-ephemeral"),
+        );
+        expect_eq!(extract_ephemeral_token(&headers, None), None);
+
+        // The `x-api-key` fallback is a standard credential too.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("sk-syn-v1-key"),
+        );
+        headers.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("openai-insecure-api-key.ek_abc"),
+        );
+        expect_eq!(extract_ephemeral_token(&headers, None), None);
+    }
+
+    #[gtest]
+    fn realtime_route_matching_handles_base_paths() {
+        assert!(is_realtime_route(Some("/v1/realtime"), None));
+        assert!(is_realtime_route(Some("/openai/v1/realtime"), None));
+        assert!(!is_realtime_route(
+            Some("/v1/realtime/client_secrets"),
+            None
+        ));
+        assert!(!is_realtime_route(Some("/v1/inference"), None));
+        assert!(is_realtime_route(Some("/api/v1/realtime"), Some("/api")));
+        assert!(!is_realtime_route(Some("/other/v1/realtime"), Some("/api")));
     }
 }
