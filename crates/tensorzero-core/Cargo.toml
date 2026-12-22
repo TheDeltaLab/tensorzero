@@ -158,6 +158,8 @@ gag = "1.0.0"
 h2 = "0.4"
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+# WebSocket client for the realtime e2e tests (`/v1/realtime`).
+tokio-tungstenite = { workspace = true }
 log = "0.4.29"
 mockall = "0.14"
 tensorzero-unsafe-helpers = { path = "../tensorzero-unsafe-helpers" }

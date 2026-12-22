@@ -90,6 +90,7 @@ export * from "./FunctionType";
 export * from "./FuserConfig";
 export * from "./GCPVertexAnthropicProvider";
 export * from "./GCPVertexGeminiProvider";
+export * from "./GeminiRealtimeTransport";
 export * from "./GetCacheStatisticsResponse";
 export * from "./GetConfigTomlResponse";
 export * from "./GetCumulativeFeedbackTimeseriesResponse";

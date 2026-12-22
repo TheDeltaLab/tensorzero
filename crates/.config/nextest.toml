@@ -105,7 +105,7 @@ default-filter = '''binary(e2e) and (
     (test(db::) and (test(postgres) or test(valkey))) |
     test(otel::) | test(otel_export) | test(otel_config_headers::) |
     test(image_url::) | test(template::) | test(health::) | test(howdy::) |
-    test(aggregated_response::) | test(built_in::)
+    test(aggregated_response::) | test(built_in::) | test(realtime::)
   )
 '''
 

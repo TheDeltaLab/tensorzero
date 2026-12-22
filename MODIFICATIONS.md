@@ -193,3 +193,11 @@ _To add an entry: append a bullet item above. The CI workflow (`modification-not
 - `crates/gateway/Cargo.toml` — Forward the optional `aws-rds-iam` feature without enabling model-provider SDKs.
 - `crates/Cargo.lock` — Lock the direct IAM signer dependencies already present in the workspace.
 - `docs/deployment/postgres.mdx` — Document IAM prerequisites, SQLx token rotation, migration ownership, validation, and rollback.
+
+## Realtime (Gemini Live): OpenAI Realtime endpoint
+
+- `crates/Cargo.toml` — Add the `tokio-tungstenite` workspace dependency (outbound WebSocket client for Gemini Live) and enable axum's `ws` feature for the inbound Realtime WebSocket endpoint (Delta-AI fork).
+- `crates/Cargo.lock` — Lock `tokio-tungstenite` / `tungstenite` / `rustls` WebSocket client dependencies for the Realtime endpoint (Delta-AI fork).
+- `crates/tensorzero-providers/Cargo.toml` — Depend on `tokio-tungstenite` for the Gemini Live transports (Delta-AI fork).
+- `crates/tensorzero-core/Cargo.toml` — Add `tokio-tungstenite` as a dev-dependency for the Realtime e2e WebSocket client (Delta-AI fork).
+- `crates/.config/nextest.toml` — Include `test(realtime::)` in the `delta` profile so the Realtime e2e tests run in the gateway-core subset (Delta-AI fork).

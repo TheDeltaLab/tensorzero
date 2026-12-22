@@ -75,6 +75,9 @@ use crate::{
 };
 use metrics::counter;
 use serde::{Deserialize, Serialize};
+use tensorzero_inference_types::realtime::{
+    RealtimeProviderRequest, RealtimeSession, RealtimeSessionConfig,
+};
 use tensorzero_stored_config::{StoredExtraBodyConfig, StoredExtraHeadersConfig};
 
 use crate::providers::{
@@ -306,6 +309,18 @@ pub struct StreamResponse {
     /// Raw response entries from failed provider attempts during fallback.
     pub failed_raw_response: Vec<RawResponseEntry>,
     /// Cost configuration from the successful provider, for computing cost after streaming completes.
+    pub cost_config: Option<CostConfig>,
+}
+
+/// Delta-AI fork: a live realtime (bidirectional streaming) session with the
+/// provider that accepted it.
+#[derive(Debug)]
+pub struct RealtimeModelResponse {
+    pub session: RealtimeSession,
+    pub model_provider_name: Arc<str>,
+    pub provider_type: Arc<str>,
+    pub model_inference_id: Uuid,
+    /// Cost configuration of the accepting provider, applied to each turn.
     pub cost_config: Option<CostConfig>,
 }
 
@@ -1016,6 +1031,111 @@ impl ModelConfig {
         }
 
         Ok(result)
+    }
+
+    /// Delta-AI fork: whether any provider this model routes to can serve a
+    /// realtime session.
+    pub fn supports_realtime(&self) -> bool {
+        self.routing.iter().any(|provider_name| {
+            self.providers
+                .get(provider_name)
+                .is_some_and(|provider| provider.config.supports_realtime())
+        })
+    }
+
+    /// Delta-AI fork: opens a realtime (bidirectional streaming) session, walking
+    /// the routing list until a provider accepts the connection.
+    ///
+    /// Only the connect phase fails over. Once a session is live, the provider
+    /// owns the connection (including its own reconnection logic): a websocket
+    /// that drops mid-conversation cannot be replayed on another provider.
+    #[tracing::instrument(skip_all, fields(model_name = model_name, otel.name = "model_realtime_connect"))]
+    pub async fn connect_realtime(
+        &self,
+        config: &RealtimeSessionConfig,
+        clients: &InferenceClients,
+        model_name: &str,
+        function_name: Option<&str>,
+        inference_id: Uuid,
+    ) -> Result<RealtimeModelResponse, Error> {
+        let mut provider_errors: IndexMap<String, Error> = IndexMap::new();
+        for provider_name in &crate::routing::effective_routing(&self.routing) {
+            let provider = self.providers.get(provider_name).ok_or_else(|| {
+                Error::new(ErrorDetails::ProviderNotFound {
+                    provider_name: provider_name.to_string(),
+                })
+            })?;
+            // Providers that cannot serve realtime are not candidates; skip them
+            // before they would be recorded as failed inferences.
+            if !provider.config.supports_realtime() {
+                continue;
+            }
+            let model_inference_id = Uuid::now_v7();
+            let request = RealtimeProviderRequest {
+                config,
+                model_name,
+                provider_name,
+                model_inference_id,
+            };
+
+            // Session establishment is the realtime equivalent of a first token,
+            // so the streaming TTFT bound is the right deadline for it.
+            let start = tokio::time::Instant::now();
+            let connect_fut = provider.config.connect_realtime(
+                request,
+                &clients.http_client,
+                &clients.credentials,
+            );
+            let response = if let Some(ttft) = provider.streaming_ttft_timeout() {
+                tokio::time::timeout(ttft, connect_fut)
+                    .await
+                    .unwrap_or_else(|_: Elapsed| {
+                        Err(Error::new(ErrorDetails::ModelProviderTimeout {
+                            provider_name: provider_name.to_string(),
+                            timeout: ttft,
+                            kind: TimeoutKind::StreamingTtft,
+                        }))
+                    })
+            } else {
+                connect_fut.await
+            };
+
+            match response {
+                Ok(session) => {
+                    if let Some(session) = crate::routing::RoutingSession::current() {
+                        session.record_provider(&self.routing, provider_name, model_name);
+                    }
+                    return Ok(RealtimeModelResponse {
+                        session,
+                        model_provider_name: Arc::from(provider_name.as_ref()),
+                        provider_type: Arc::from(provider.config.provider_type()),
+                        model_inference_id,
+                        cost_config: provider.cost.clone(),
+                    });
+                }
+                Err(error) => {
+                    if let Some(session) = crate::routing::RoutingSession::current() {
+                        session.record_provider(&self.routing, provider_name, model_name);
+                    }
+                    record_failed_model_inference(
+                        clients,
+                        inference_id,
+                        model_name,
+                        provider_name,
+                        function_name,
+                        &error,
+                        start.elapsed(),
+                    );
+                    if !crate::routing::should_failover(&error) {
+                        return Err(error);
+                    }
+                    provider_errors.insert(provider_name.to_string(), error);
+                }
+            }
+        }
+        Err(Error::new(ErrorDetails::AllModelProvidersFailed {
+            provider_errors,
+        }))
     }
 
     pub async fn start_batch_inference<'request>(

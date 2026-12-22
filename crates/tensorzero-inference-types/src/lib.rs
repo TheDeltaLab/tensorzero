@@ -14,6 +14,7 @@ pub mod extra_body;
 pub mod extra_headers;
 pub mod inference_response;
 pub mod provider_trait;
+pub mod realtime;
 pub mod serde_helpers;
 pub mod tool;
 pub mod utils;

@@ -15,6 +15,7 @@ pub mod embeddings;
 pub mod error;
 mod image_generations;
 pub mod infer;
+pub mod realtime;
 pub mod rerank;
 pub mod responses;
 pub mod stream_aggregator;
@@ -33,6 +34,7 @@ use chat_completions::chat_completions_handler;
 use completions::completions_handler;
 use embeddings::embeddings_handler;
 use image_generations::image_generations_handler;
+use realtime::realtime_handler;
 use rerank::rerank_handler;
 use responses::responses_handler;
 use systemone::systemone_handler;
@@ -81,6 +83,9 @@ pub fn build_openai_compatible_routes() -> RouteHandlers {
             ("/v1/completions", post(completions_handler)),
             ("/openai/v1/responses", post(responses_handler)),
             ("/v1/responses", post(responses_handler)),
+            // OpenAI Realtime API (WebSocket); the model must support realtime sessions
+            ("/openai/v1/realtime", get(realtime_handler)),
+            ("/v1/realtime", get(realtime_handler)),
             ("/openai/v1/rerank", post(rerank_handler)),
             ("/v1/rerank", post(rerank_handler)),
             (
@@ -166,6 +171,8 @@ mod tests {
             "/v1/completions",
             "/openai/v1/responses",
             "/v1/responses",
+            "/openai/v1/realtime",
+            "/v1/realtime",
             "/openai/v1/rerank",
             "/v1/rerank",
             "/openai/v1/reranks",
