@@ -2017,6 +2017,7 @@ mod tests {
         };
         let templates = Arc::new(TemplateConfig::default());
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2365,6 +2366,7 @@ mod tests {
             "required": ["answer"]
         }));
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),

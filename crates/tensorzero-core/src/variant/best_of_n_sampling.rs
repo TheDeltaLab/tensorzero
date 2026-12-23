@@ -838,6 +838,7 @@ impl BestOfNEvaluatorConfig {
         };
         Ok((
             ModelInferenceRequest {
+                prompt_cache_breakpoints: &[],
                 inference_id: inference_config.ids.inference_id,
                 messages,
                 system,
@@ -1507,6 +1508,7 @@ mod tests {
             messages: vec![],
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),

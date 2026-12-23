@@ -47,6 +47,7 @@ use crate::model::ModelTable;
 use crate::model::StreamResponse;
 use crate::model::StreamResponseAndMessages;
 use crate::relay::TensorzeroRelay;
+use tensorzero_inference_types::PromptCacheBreakpoint;
 use tensorzero_inference_types::ProviderToolCallConfig;
 use tensorzero_types::ApiType;
 
@@ -155,6 +156,9 @@ pub struct InferenceConfig {
     /// preserve the inbound protocol outbound. `None` for non-OpenAI-compatible
     /// entrypoints and batch inference (always chat).
     pub requested_api_type: Option<ApiType>,
+    /// User text blocks the caller marked as prompt-cache breakpoints.
+    /// Forwarded to `ModelInferenceRequest`.
+    pub prompt_cache_breakpoints: Vec<PromptCacheBreakpoint>,
 }
 
 /// Maps to the subset of Config that applies to the current inference request.
@@ -181,6 +185,7 @@ impl BatchInferenceConfig {
         )
         .map(
             |(tool_config, dynamic_output_schema, episode_id, inference_id)| InferenceConfig {
+                prompt_cache_breakpoints: Vec::new(),
                 requested_api_type: None,
                 templates: Arc::clone(&self.templates),
                 tool_config: tool_config.clone(),
@@ -862,6 +867,7 @@ fn prepare_model_inference_request<'request>(
                     .fetch_and_encode_input_files_before_inference,
                 extra_cache_key: inference_config.extra_cache_key.clone(),
                 requested_api_type: inference_config.requested_api_type,
+                prompt_cache_breakpoints: &inference_config.prompt_cache_breakpoints,
                 inference_params_v2: ChatCompletionInferenceParamsV2 {
                     reasoning_effort: inference_params.chat_completion.reasoning_effort.clone(),
                     service_tier: inference_params.chat_completion.service_tier.clone(),
@@ -914,6 +920,7 @@ fn prepare_model_inference_request<'request>(
                 extra_headers,
                 extra_cache_key: inference_config.extra_cache_key.clone(),
                 requested_api_type: inference_config.requested_api_type,
+                prompt_cache_breakpoints: &inference_config.prompt_cache_breakpoints,
                 inference_params_v2: ChatCompletionInferenceParamsV2 {
                     reasoning_effort: inference_params.chat_completion.reasoning_effort.clone(),
                     service_tier: inference_params.chat_completion.service_tier.clone(),
@@ -1199,6 +1206,7 @@ mod tests {
 
         // Create a sample inference config
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: Arc::new(templates.clone()),
             tool_config: Some(tool_config_arc),
@@ -1342,6 +1350,7 @@ mod tests {
         let dynamic_output_schema =
             JSONSchema::compile_background(dynamic_output_schema_value.clone());
         let inference_config_dynamic = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -1454,6 +1463,7 @@ mod tests {
         let templates = Arc::new(get_test_template_config().await);
         let inference_params = InferenceParams::default();
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates,
             tool_config: None,
@@ -1788,6 +1798,7 @@ mod tests {
         let templates = Arc::new(get_test_template_config().await);
         let inference_params = InferenceParams::default();
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates,
             tool_config: None,

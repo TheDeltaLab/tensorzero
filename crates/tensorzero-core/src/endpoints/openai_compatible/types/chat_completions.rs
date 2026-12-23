@@ -40,6 +40,7 @@ use crate::inference::types::{
 use crate::serde_util::is_none_or_empty;
 use crate::tool::{ProviderTool, ToolResult};
 use crate::variant::JsonMode;
+use tensorzero_inference_types::PromptCacheBreakpoint;
 use tensorzero_inference_types::tool::DynamicToolParams;
 
 // ============================================================================
@@ -183,6 +184,10 @@ pub struct OpenAICompatibleParams {
     pub tensorzero_include_raw_response: bool,
     #[serde(flatten)]
     pub unknown_fields: HashMap<String, Value>,
+    /// User text blocks marked as prompt-cache breakpoints, collected by the
+    /// Responses adapter. Not part of the JSON body.
+    #[serde(skip)]
+    pub prompt_cache_breakpoints: Vec<PromptCacheBreakpoint>,
 }
 
 #[derive(Deserialize)]
@@ -536,6 +541,7 @@ impl Params {
                 .tensorzero_internal_dynamic_variant_config,
             extra_internal_tags: HashMap::new(),
             requested_api_type: None,
+            prompt_cache_breakpoints: openai_compatible_params.prompt_cache_breakpoints,
         })
     }
 }

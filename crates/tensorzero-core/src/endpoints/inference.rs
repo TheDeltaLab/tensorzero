@@ -79,6 +79,7 @@ use crate::variant::chat_completion::UninitializedChatCompletionConfig;
 use crate::variant::dynamic::load_dynamic_variant_info;
 use crate::variant::{InferenceConfig, Variant, VariantConfig, VariantInfo};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
+use tensorzero_inference_types::PromptCacheBreakpoint;
 use tensorzero_inference_types::tool::DynamicToolParams;
 use tensorzero_inference_types::utils::serialize_or_log;
 use tensorzero_types::inference_params::JsonMode;
@@ -136,6 +137,10 @@ pub struct Params {
     /// Not part of the public JSON API.
     #[serde(skip)]
     pub requested_api_type: Option<ApiType>,
+    /// User text blocks the caller marked as prompt-cache breakpoints on
+    /// `/openai/v1/responses`. Not part of the public JSON API.
+    #[serde(skip)]
+    pub prompt_cache_breakpoints: Vec<PromptCacheBreakpoint>,
     // dynamic information about tool calling. Don't directly include `dynamic_tool_params` in `Params`.
     #[serde(flatten)]
     pub dynamic_tool_params: DynamicToolParams,
@@ -595,6 +600,7 @@ pub async fn inference(
             include_raw_usage: params.include_raw_usage,
             include_aggregated_response: params.include_aggregated_response,
             requested_api_type: params.requested_api_type,
+            prompt_cache_breakpoints: &params.prompt_cache_breakpoints,
         }))
         .await;
         let output = match result {
@@ -686,6 +692,7 @@ pub async fn inference(
             include_raw_usage: params.include_raw_usage,
             include_aggregated_response: params.include_aggregated_response,
             requested_api_type: params.requested_api_type,
+            prompt_cache_breakpoints: &params.prompt_cache_breakpoints,
         }))
         .await;
 
@@ -879,6 +886,7 @@ struct InferVariantArgs<'a> {
     include_raw_usage: bool,
     include_aggregated_response: bool,
     requested_api_type: Option<ApiType>,
+    prompt_cache_breakpoints: &'a [PromptCacheBreakpoint],
 }
 
 async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Error> {
@@ -911,6 +919,7 @@ async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Er
         include_raw_usage,
         include_aggregated_response,
         requested_api_type,
+        prompt_cache_breakpoints,
     } = args;
 
     // Will be edited by the variant as part of making the request so we must clone here
@@ -934,6 +943,7 @@ async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Er
         extra_body: extra_body.clone(),
         extra_headers: extra_headers.clone(),
         requested_api_type,
+        prompt_cache_breakpoints: prompt_cache_breakpoints.to_vec(),
     });
 
     if stream {

@@ -31,6 +31,7 @@ use crate::inference::types::chat_completion_inference_params::ServiceTier;
 use crate::inference::types::current_timestamp;
 use crate::inference::types::{Thought, ThoughtSummaryBlock, Usage};
 use crate::tool::OpenAICustomTool;
+use tensorzero_inference_types::PromptCacheBreakpoint;
 
 /// Tool definition accepted by the OpenAI Responses API adapter.
 ///
@@ -219,6 +220,7 @@ pub struct OpenAICompatibleResponsesParams {
 
 impl OpenAICompatibleResponsesParams {
     pub fn into_chat_params(self) -> Result<OpenAICompatibleParams, Error> {
+        let prompt_cache_breakpoints = prompt_cache_breakpoints(&self.input);
         let messages = responses_input_to_messages(self.input, self.instructions)?;
         let max_tokens = match (self.max_output_tokens, self.max_tokens) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -260,9 +262,37 @@ impl OpenAICompatibleResponsesParams {
             tensorzero_include_original_response: self.tensorzero_include_original_response,
             tensorzero_include_raw_response: self.tensorzero_include_raw_response,
             unknown_fields: self.unknown_fields,
+            prompt_cache_breakpoints,
             ..Default::default()
         })
     }
+}
+
+/// Collects the user text parts that carry `prompt_cache_breakpoint`, so a
+/// provider that supports the mark can put it back on the same text. Marks on
+/// system, developer and assistant content are not kept.
+fn prompt_cache_breakpoints(input: &Value) -> Vec<PromptCacheBreakpoint> {
+    let Value::Array(items) = input else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.get("role").and_then(Value::as_str),
+                Some("system" | "developer" | "assistant")
+            )
+        })
+        .filter_map(|item| item.get("content")?.as_array())
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
+        .filter_map(|part| {
+            Some(PromptCacheBreakpoint {
+                text: part.get("text")?.as_str()?.to_string(),
+                breakpoint: part.get("prompt_cache_breakpoint")?.clone(),
+            })
+        })
+        .collect()
 }
 
 pub fn responses_input_to_messages(
@@ -824,6 +854,61 @@ mod tests {
             }
             _ => panic!("expected user"),
         }
+    }
+
+    #[gtest]
+    fn test_prompt_cache_breakpoints_are_collected_and_text_stays_text() {
+        let body = json!({
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "system",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "System prompt",
+                        "prompt_cache_breakpoint": {"mode": "explicit"}
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Stable context",
+                            "prompt_cache_breakpoint": {"mode": "explicit"}
+                        },
+                        {"type": "input_text", "text": "This turn's question"}
+                    ]
+                }
+            ]
+        });
+        let params: OpenAICompatibleResponsesParams =
+            serde_json::from_value(body).expect("body should deserialize");
+        let chat_params = params
+            .into_chat_params()
+            .expect("into_chat_params should succeed");
+
+        expect_that!(
+            chat_params.prompt_cache_breakpoints,
+            elements_are![eq(&PromptCacheBreakpoint {
+                text: "Stable context".to_string(),
+                breakpoint: json!({"mode": "explicit"}),
+            })]
+        );
+        // The marked part is still ordinary text, so providers that know nothing
+        // about the mark send it like any other text.
+        let OpenAICompatibleMessage::User(user) = &chat_params.messages[1] else {
+            panic!("expected the second message to be the user message");
+        };
+        expect_that!(
+            user.content,
+            eq(&json!([
+                {"type": "text", "text": "Stable context"},
+                {"type": "text", "text": "This turn's question"}
+            ]))
+        );
     }
 
     #[test]

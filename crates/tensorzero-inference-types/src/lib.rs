@@ -1102,6 +1102,20 @@ pub enum ToolConfigRef<'a> {
 // ModelInferenceRequest
 // =============================================================================
 
+/// A user text block that the caller marked as the end of a prompt prefix worth
+/// caching (`prompt_cache_breakpoint` on an OpenAI text part).
+///
+/// The block is identified by its text: a text block has no slot for provider
+/// fields, and matching by text needs no bookkeeping across message
+/// conversions. A provider that supports such marks writes `breakpoint` onto
+/// the matching block; every other provider sends the text as usual.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptCacheBreakpoint {
+    pub text: String,
+    /// The caller's mark, forwarded as-is.
+    pub breakpoint: Value,
+}
+
 /// Top-level TensorZero type for an inference request to a particular model.
 /// This should contain all the information required to make a valid inference request
 /// for a provider, except for information about what model to actually request,
@@ -1136,6 +1150,11 @@ pub struct ModelInferenceRequest<'a> {
     /// Skipped when `None` so existing cache keys are unaffected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_api_type: Option<tensorzero_types::ApiType>,
+    /// User text blocks the caller marked as prompt-cache breakpoints.
+    /// Not serialized: a mark never changes the model's answer, so it must not
+    /// change the gateway's cache key.
+    #[serde(skip)]
+    pub prompt_cache_breakpoints: &'a [PromptCacheBreakpoint],
     #[serde(flatten)]
     pub inference_params_v2: tensorzero_types::inference_params::ChatCompletionInferenceParamsV2,
     pub fetch_and_encode_input_files_before_inference: bool,

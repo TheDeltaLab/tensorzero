@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tensorzero_inference_types::utils::warn_inference_parameter_not_supported;
 use tensorzero_inference_types::{
-    OpenAICustomTool, OpenAICustomToolFormat, OpenAIGrammarSyntax,
+    OpenAICustomTool, OpenAICustomToolFormat, OpenAIGrammarSyntax, PromptCacheBreakpoint,
     ProviderInferenceResponseStreamInner, ToolConfigRef,
 };
 use tensorzero_types::ThoughtSummaryBlock;
@@ -627,24 +627,27 @@ impl<'a> OpenAIResponsesRequest<'a> {
             }
         };
 
+        let mut input = prepare_openai_responses_messages(
+            request
+                .system
+                .as_deref()
+                .map(|m| SystemOrDeveloper::System(Cow::Borrowed(m))),
+            &request.messages,
+            OpenAIMessagesConfig {
+                json_mode: Some(&request.json_mode),
+                provider_type,
+                fetch_and_encode_input_files_before_inference: request
+                    .fetch_and_encode_input_files_before_inference,
+                content_type_overrides: None,
+                reasoning_field_name: ReasoningFieldName::ReasoningContent,
+            },
+        )
+        .await?;
+        mark_prompt_cache_breakpoints(&mut input, request.prompt_cache_breakpoints);
+
         let mut openai_responses_request = Self {
             model: openai_model,
-            input: prepare_openai_responses_messages(
-                request
-                    .system
-                    .as_deref()
-                    .map(|m| SystemOrDeveloper::System(Cow::Borrowed(m))),
-                &request.messages,
-                OpenAIMessagesConfig {
-                    json_mode: Some(&request.json_mode),
-                    provider_type,
-                    fetch_and_encode_input_files_before_inference: request
-                        .fetch_and_encode_input_files_before_inference,
-                    content_type_overrides: None,
-                    reasoning_field_name: ReasoningFieldName::ReasoningContent,
-                },
-            )
-            .await?,
+            input,
             text: OpenAIResponsesTextConfig {
                 format: text_format,
                 verbosity: None, // handled below
@@ -772,7 +775,7 @@ impl OpenAIResponsesInput<'_> {
         match self {
             OpenAIResponsesInput::Known(OpenAIResponsesInputInner::Message(msg)) => {
                 for block in &msg.content {
-                    if let OpenAIResponsesInputMessageContent::InputText { text } = block
+                    if let OpenAIResponsesInputMessageContent::InputText { text, .. } = block
                         && text.to_lowercase().contains(value)
                     {
                         return true;
@@ -825,6 +828,9 @@ pub struct OpenAIResponsesInputMessage<'a> {
 pub enum OpenAIResponsesInputMessageContent<'a> {
     InputText {
         text: Cow<'a, str>,
+        /// The caller's prompt-cache mark for this text, forwarded as-is.
+        #[serde(default)]
+        prompt_cache_breakpoint: Option<Cow<'a, Value>>,
     },
     InputImage {
         image_url: Cow<'a, str>,
@@ -865,6 +871,8 @@ impl Serialize for OpenAIResponsesInputMessageContent<'_> {
         enum Helper<'a> {
             InputText {
                 text: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                prompt_cache_breakpoint: Option<&'a Value>,
             },
             InputImage {
                 image_url: &'a str,
@@ -880,9 +888,14 @@ impl Serialize for OpenAIResponsesInputMessageContent<'_> {
             },
         }
         match self {
-            OpenAIResponsesInputMessageContent::InputText { text } => {
-                Helper::InputText { text }.serialize(serializer)
+            OpenAIResponsesInputMessageContent::InputText {
+                text,
+                prompt_cache_breakpoint,
+            } => Helper::InputText {
+                text,
+                prompt_cache_breakpoint: prompt_cache_breakpoint.as_deref(),
             }
+            .serialize(serializer),
             OpenAIResponsesInputMessageContent::InputImage { image_url, detail } => {
                 Helper::InputImage {
                     image_url,
@@ -895,6 +908,36 @@ impl Serialize for OpenAIResponsesInputMessageContent<'_> {
             }
             OpenAIResponsesInputMessageContent::OutputText { text } => {
                 Helper::OutputText { text }.serialize(serializer)
+            }
+        }
+    }
+}
+
+/// Puts the caller's prompt-cache marks back on the user text they were sent with.
+fn mark_prompt_cache_breakpoints<'a>(
+    input: &mut [OpenAIResponsesInput<'a>],
+    breakpoints: &'a [PromptCacheBreakpoint],
+) {
+    if breakpoints.is_empty() {
+        return;
+    }
+    for item in input {
+        let OpenAIResponsesInput::Known(OpenAIResponsesInputInner::Message(message)) = item else {
+            continue;
+        };
+        if message.role != "user" {
+            continue;
+        }
+        for content in &mut message.content {
+            let OpenAIResponsesInputMessageContent::InputText {
+                text,
+                prompt_cache_breakpoint,
+            } = content
+            else {
+                continue;
+            };
+            if let Some(marked) = breakpoints.iter().find(|marked| marked.text == *text) {
+                *prompt_cache_breakpoint = Some(Cow::Borrowed(&marked.breakpoint));
             }
         }
     }
@@ -1113,6 +1156,7 @@ async fn tensorzero_to_openai_responses_user_messages<'a>(
                         role: "user",
                         content: vec![OpenAIResponsesInputMessageContent::InputText {
                             text: Cow::Borrowed(text),
+                            prompt_cache_breakpoint: None,
                         }],
                     }),
                 ));
@@ -4223,6 +4267,62 @@ mod tests {
             effort_sent_upstream("gpt-5-nano", "none").await.as_deref(),
             some(eq("none")),
             "models outside the map should keep `none`"
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_prompt_cache_breakpoint_is_sent_on_the_marked_user_text() {
+        let breakpoints = [PromptCacheBreakpoint {
+            text: "Stable context".to_string(),
+            breakpoint: serde_json::json!({"mode": "explicit"}),
+        }];
+        let request = ModelInferenceRequest {
+            inference_id: Uuid::now_v7(),
+            system: Some("Stable context".to_string()),
+            messages: vec![RequestMessage {
+                role: Role::User,
+                content: vec![
+                    "Stable context".to_string().into(),
+                    "This turn's question".to_string().into(),
+                ],
+            }],
+            function_type: FunctionType::Chat,
+            prompt_cache_breakpoints: &breakpoints,
+            ..Default::default()
+        };
+
+        let openai_responses_request = OpenAIResponsesRequest::new(
+            "gpt-4o",
+            PROVIDER_TYPE,
+            &request,
+            false,
+            &[],
+            "test-model",
+            "test-provider",
+        )
+        .await
+        .expect("request should build");
+        let body =
+            serde_json::to_value(&openai_responses_request).expect("request should serialize");
+
+        // Only the user text the caller marked carries the mark: not the system
+        // message with the same text, and not the unmarked user text.
+        expect_that!(
+            body["input"][0]["content"],
+            eq(&serde_json::json!([{"type": "input_text", "text": "Stable context"}]))
+        );
+        expect_that!(
+            body["input"][1]["content"],
+            eq(&serde_json::json!([{
+                "type": "input_text",
+                "text": "Stable context",
+                "prompt_cache_breakpoint": {"mode": "explicit"}
+            }]))
+        );
+        expect_that!(
+            body["input"][2]["content"],
+            eq(&serde_json::json!([{"type": "input_text", "text": "This turn's question"}]))
         );
     }
 

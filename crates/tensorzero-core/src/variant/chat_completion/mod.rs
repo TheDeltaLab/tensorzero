@@ -1461,6 +1461,7 @@ mod tests {
         };
         let inference_params = InferenceParams::default();
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: templates.clone(),
             tool_config: None,
@@ -1528,6 +1529,7 @@ mod tests {
             embedding_models: Arc::new(EmbeddingModelTable::default()),
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: templates.clone(),
             tool_config: None,
@@ -1608,6 +1610,7 @@ mod tests {
             ),
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: templates.clone(),
             tool_config: None,
@@ -1715,6 +1718,7 @@ mod tests {
             embedding_models: Arc::new(EmbeddingModelTable::default()),
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: templates.clone(),
             tool_config: None,
@@ -1805,6 +1809,7 @@ mod tests {
         };
         let weather_tool_config = get_temperature_tool_config();
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: templates.clone(),
             tool_config: Some(Arc::new(weather_tool_config)),
@@ -1906,6 +1911,7 @@ mod tests {
             all_explicit_template_names: HashSet::new(),
         }));
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: templates.clone(),
             tool_config: None,
@@ -1992,6 +1998,7 @@ mod tests {
             embedding_models: Arc::new(EmbeddingModelTable::default()),
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2128,6 +2135,7 @@ mod tests {
             "required": ["answer"]
         }));
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2252,6 +2260,7 @@ mod tests {
             "required": ["response"]
         }));
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2524,6 +2533,7 @@ mod tests {
             embedding_models: embedding_models.clone(),
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2608,6 +2618,7 @@ mod tests {
             embedding_models: embedding_models.clone(),
         };
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2717,6 +2728,7 @@ mod tests {
         });
         let mut inference_params = InferenceParams::default();
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2825,6 +2837,7 @@ mod tests {
             ..Default::default()
         });
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             ids: InferenceIds {
                 inference_id: Uuid::now_v7(),
@@ -2910,6 +2923,7 @@ mod tests {
         }));
         let dynamic_output_schema_value = dynamic_output_schema.value.clone();
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: Arc::new(templates.clone()),
             tool_config: None,
