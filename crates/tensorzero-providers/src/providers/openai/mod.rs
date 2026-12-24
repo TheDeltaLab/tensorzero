@@ -2032,7 +2032,10 @@ impl<'a> SystemOrDeveloper<'a> {
             OpenAIResponsesInputMessage {
                 role,
                 id: None,
-                content: vec![OpenAIResponsesInputMessageContent::InputText { text }],
+                content: vec![OpenAIResponsesInputMessageContent::InputText {
+                    text,
+                    prompt_cache_breakpoint: None,
+                }],
             },
         ))
     }

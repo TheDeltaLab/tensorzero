@@ -731,6 +731,7 @@ mod tests {
                 std::sync::LazyLock::new(|| serde_json::json!({"type": "object"}));
 
             let request = ModelInferenceRequest {
+                prompt_cache_breakpoints: &[],
                 inference_id: Uuid::now_v7(),
                 messages: vec![RequestMessage {
                     role: Role::User,
@@ -796,6 +797,8 @@ mod tests {
         let ModelInferenceRequest {
             // Excluded from cache key (unique per request)
             inference_id: _,
+            // Excluded from cache key (a provider cache hint, never changes the answer)
+            prompt_cache_breakpoints: _,
             // All remaining fields participate via JSON serialization
             messages: _,
             system: _,

@@ -1012,6 +1012,7 @@ impl RateLimitedRequest for ModelInferenceRequest<'_> {
             extra_headers: _,
             extra_cache_key: _,
             requested_api_type: _,
+            prompt_cache_breakpoints: _,
             inference_params_v2: _,
         } = self;
 

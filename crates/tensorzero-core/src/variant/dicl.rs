@@ -1453,6 +1453,7 @@ mod tests {
         // Setup inference config
         let templates = get_test_template_config().await;
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: Arc::new(templates),
             tool_config: None,
@@ -1583,6 +1584,7 @@ mod tests {
         // Setup inference config
         let templates = get_test_template_config().await;
         let inference_config = InferenceConfig {
+            prompt_cache_breakpoints: Vec::new(),
             requested_api_type: None,
             templates: Arc::new(templates),
             tool_config: None,

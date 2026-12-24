@@ -132,6 +132,7 @@ impl TryFrom<ClientInferenceParams> for Params {
     type Error = Error;
     fn try_from(this: ClientInferenceParams) -> Result<Self, Error> {
         Ok(Params {
+            prompt_cache_breakpoints: Vec::new(),
             function_name: this.function_name,
             model_name: this.model_name,
             episode_id: this.episode_id,
@@ -199,6 +200,7 @@ fn assert_params_match(client_params: ClientInferenceParams) {
         api_key: _,
     } = client_params;
     let _ = Params {
+        prompt_cache_breakpoints: Vec::new(),
         function_name,
         model_name,
         episode_id,

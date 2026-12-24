@@ -95,6 +95,7 @@ impl Variant for ChainOfThoughtConfig {
         let augmented_output_schema = prepare_thinking_output_schema(original_output_schema);
         let augmented_inference_config = Arc::new(InferenceConfig {
             requested_api_type: inference_config.requested_api_type,
+            prompt_cache_breakpoints: inference_config.prompt_cache_breakpoints.clone(),
             dynamic_output_schema: Some(Arc::new(augmented_output_schema)),
             tool_config: None, // Dynamic tool configs are handled farther down, we don't need to set that here
             templates: Arc::clone(&inference_config.templates),
