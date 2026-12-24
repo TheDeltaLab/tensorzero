@@ -44,7 +44,7 @@ edition = "2024"
 # `delta-observability` 自动定位到 rust/。
 # 仅经 `internal-observability` feature 激活（optional）：公开构建不解析
 # 本条目，开源代码可正常构建。
-delta-observability = { git = "https://github.com/TheDeltaLab/observability", rev = "cb9433ff5a1d1bdce4963871cb378044bc443f09" }
+delta-observability = { git = "https://github.com/TheDeltaLab/observability", rev = "8e6050a3936285fc27795bd28554e8e997397e7b" }
 deno_core = "0.398.0"
 reqwest = { version = "0.13", features = ["multipart", "json", "query", "http2"] }
 serde = { version = "1.0.204", features = ["derive", "rc"] }

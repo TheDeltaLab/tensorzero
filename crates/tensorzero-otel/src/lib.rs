@@ -49,6 +49,7 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{BatchLogProcessor, LogProcessor, SdkLogRecord, SdkLoggerProvider};
 use opentelemetry_sdk::trace::SdkTracer;
 use opentelemetry_sdk::trace::{SdkTracerProvider, SpanExporter};
+use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_LINE_NUMBER};
 use tensorzero_overhead::OverheadTimingLayer;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_util::task::TaskTracker;
@@ -523,10 +524,7 @@ impl LogProcessor for EventNameSanitizingProcessor {
         record: &mut SdkLogRecord,
         instrumentation: &opentelemetry::InstrumentationScope,
     ) {
-        if record.event_name().is_some_and(is_tracing_auto_event_name) {
-            // proto3 空串即缺省值，OTLP 序列化时等同于未设置。
-            record.set_event_name("");
-        }
+        normalize_event_name(record);
         self.inner.emit(record, instrumentation);
     }
 
@@ -543,10 +541,27 @@ impl LogProcessor for EventNameSanitizingProcessor {
     }
 }
 
-/// tracing 自动生成的事件名（`event 文件:行`）。显式 `event!(name: ...)`
-/// 命名的事件不会以此前缀开头，予以保留。
-fn is_tracing_auto_event_name(name: &str) -> bool {
-    name.starts_with(TRACING_AUTO_EVENT_NAME_PREFIX)
+// The bridge uses tracing's default "event file:line" as the OTLP event
+// name. Keep that location on internal logs before clearing the synthetic
+// name. Named events (including access logs) have no location in this field.
+fn normalize_event_name(record: &mut SdkLogRecord) {
+    let Some(location) = record
+        .event_name()
+        .and_then(|name| name.strip_prefix(TRACING_AUTO_EVENT_NAME_PREFIX))
+    else {
+        return;
+    };
+    record.set_event_name("");
+    if cfg!(feature = "internal-observability")
+        && let Some((file, line)) = location.rsplit_once(':')
+        && !file.is_empty()
+        && !std::path::Path::new(file).is_absolute()
+        && let Ok(line) = line.parse::<u32>()
+        && line > 0
+    {
+        record.add_attribute(CODE_FILE_PATH, file);
+        record.add_attribute(CODE_LINE_NUMBER, i64::from(line));
+    }
 }
 
 /// Builds a new `SdkLoggerProvider` for OTLP log export, using the same gRPC
@@ -1822,7 +1837,7 @@ pub fn setup_metrics(
 
 #[cfg(test)]
 mod tests {
-    use super::is_tracing_auto_event_name;
+    use super::normalize_event_name;
     use super::{
         DEFAULT_OTLP_HEADER_PREFIX, OtlpHeaderPrefixes, TENSORZERO_DEFAULTS,
         TENSORZERO_OTLP_ATTRIBUTE_PREFIX, TENSORZERO_OTLP_HEADERS_PREFIX,
@@ -1833,6 +1848,8 @@ mod tests {
     use googletest::prelude::*;
     #[cfg(feature = "internal-observability")]
     use http::HeaderMap;
+    use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
+    use opentelemetry_sdk::logs::SdkLoggerProvider;
 
     /// The public `TENSORZERO_OTLP_*_PREFIX` constants are used by clients targeting a
     /// default gateway. Ensure they stay in sync with the prefixes derived from
@@ -1856,15 +1873,35 @@ mod tests {
     }
 
     #[gtest]
-    fn tracing_auto_event_names_are_detected() {
-        assert!(is_tracing_auto_event_name(
-            "event tensorzero-error/src/lib.rs:1323"
-        ));
-        assert!(is_tracing_auto_event_name("event src/foo.rs:1"));
-        // 显式命名 / 规范事件名：保留。
-        assert!(!is_tracing_auto_event_name("stt.finalized"));
-        assert!(!is_tracing_auto_event_name("http.request"));
-        assert!(!is_tracing_auto_event_name("event")); // 无空格，非自动形态
+    fn tracing_auto_event_names_are_normalized() {
+        let provider = SdkLoggerProvider::builder().build();
+        let logger = provider.logger("test");
+        let mut record = logger.create_log_record();
+        record.set_event_name("event tensorzero-error/src/lib.rs:1323");
+        normalize_event_name(&mut record);
+        assert_eq!(record.event_name(), Some(""));
+        #[cfg(feature = "internal-observability")]
+        {
+            let attributes: Vec<_> = record.attributes_iter().cloned().collect();
+            assert_eq!(
+                attributes,
+                vec![
+                    (
+                        "code.file.path".into(),
+                        "tensorzero-error/src/lib.rs".into()
+                    ),
+                    ("code.line.number".into(), 1323_i64.into()),
+                ]
+            );
+        }
+        #[cfg(not(feature = "internal-observability"))]
+        assert_eq!(record.attributes_iter().count(), 0);
+
+        let mut access = logger.create_log_record();
+        access.set_event_name("http.request");
+        normalize_event_name(&mut access);
+        assert_eq!(access.event_name(), Some("http.request"));
+        assert_eq!(access.attributes_iter().count(), 0);
     }
 
     /// A custom base prefix is reflected in all three derived header families, with the
