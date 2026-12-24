@@ -66,13 +66,18 @@ pub fn events_for_result(
     } else {
         react_id.clone()
     };
-    let business_sub_type = metadata_string(&metadata, "business_sub_type")
-        .unwrap_or_else(|| "consume_free".to_string());
     let upstream_model_name = metadata_string(&metadata, "model_name");
     let is_free = metadata
         .get("is_free")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let business_sub_type = metadata_string(&metadata, "business_sub_type").unwrap_or_else(|| {
+        if is_free {
+            "consume_free".to_string()
+        } else {
+            "consume_verdent".to_string()
+        }
+    });
 
     result
         .model_inference_results()
@@ -224,7 +229,7 @@ pub fn dispatch_async(
                 match client
                     .post(kafka_url)
                     .timeout(DEFAULT_CONSUME_TIMEOUT)
-                    .header("x-kafka-topic", "model.usage.v1")
+                    .header("x-kafka-topic", "settlement.consume.v1")
                     .json(&payload)
                     .send()
                     .await
