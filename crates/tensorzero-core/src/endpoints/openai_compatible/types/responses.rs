@@ -171,6 +171,8 @@ pub struct OpenAICompatibleResponsesReasoning {
 #[derive(Clone, Debug, Deserialize)]
 pub struct OpenAICompatibleResponsesParams {
     pub model: String,
+    #[serde(default)]
+    pub request_metadata: Value,
     pub input: Value,
     pub instructions: Option<String>,
     pub stream: Option<bool>,
@@ -235,6 +237,7 @@ impl OpenAICompatibleResponsesParams {
         Ok(OpenAICompatibleParams {
             messages,
             model: self.model,
+            request_metadata: self.request_metadata,
             frequency_penalty: self.frequency_penalty,
             max_tokens,
             presence_penalty: self.presence_penalty,

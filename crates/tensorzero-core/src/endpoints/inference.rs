@@ -86,6 +86,10 @@ use tensorzero_types::inference_params::JsonMode;
 
 pub use tensorzero_types::{ChatInferenceResponse, InferenceResponse, JsonInferenceResponse};
 
+fn default_request_metadata() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
 use crate::endpoints::namespace::{
     validate_model_namespace, validate_variant_namespace_at_inference,
 };
@@ -109,6 +113,9 @@ pub struct Params {
     pub namespace: Option<Namespace>,
     // the input for the inference
     pub input: Input,
+    /// Opaque business/request context forwarded to billing and observability.
+    #[serde(default = "default_request_metadata")]
+    pub request_metadata: Value,
     // default False
     pub stream: Option<bool>,
     // Inference-time overrides for variant types (use with caution)
@@ -207,6 +214,9 @@ struct InferenceMetadata {
     pub input_messages: Vec<RequestMessage>,
     pub previous_model_inference_results: Vec<ModelInferenceResponseWithMetadata>,
     pub tags: HashMap<String, String>,
+    pub request_metadata: Value,
+    pub request_id: String,
+    pub billing_client: TensorzeroHttpClient,
     pub tool_config: Option<ToolCallConfig>,
     pub dynamic_output_schema: Option<JSONSchema>,
     pub cached: bool,
@@ -403,6 +413,21 @@ pub async fn inference(
     params
         .tags
         .extend(std::mem::take(&mut params.extra_internal_tags));
+    let request_id = params
+        .tags
+        .get(SYNAPSE_REQUEST_ID_TAG)
+        .cloned()
+        .unwrap_or_else(|| inference_id.to_string());
+    if !params.request_metadata.is_object() {
+        params.request_metadata = Value::Object(Default::default());
+    }
+    if let Some(model_name) = &params.model_name
+        && let Some(metadata) = params.request_metadata.as_object_mut()
+    {
+        metadata
+            .entry("model_name")
+            .or_insert_with(|| Value::String(model_name.clone()));
+    }
 
     // Retrieve or generate the episode ID
     let episode_id = params.episode_id.unwrap_or_else(Uuid::now_v7);
@@ -593,6 +618,8 @@ pub async fn inference(
             postgres_connection_info: &postgres_connection_info,
             primary_datastore,
             tags: &params.tags,
+            request_metadata: &params.request_metadata,
+            request_id: &request_id,
             extra_body: &params.extra_body,
             extra_headers: &params.extra_headers,
             include_original_response: params.include_original_response,
@@ -685,6 +712,8 @@ pub async fn inference(
             postgres_connection_info: &postgres_connection_info,
             primary_datastore,
             tags: &params.tags,
+            request_metadata: &params.request_metadata,
+            request_id: &request_id,
             extra_body: &params.extra_body,
             extra_headers: &params.extra_headers,
             include_original_response: params.include_original_response,
@@ -879,6 +908,8 @@ struct InferVariantArgs<'a> {
     postgres_connection_info: &'a PostgresConnectionInfo,
     primary_datastore: PrimaryDatastore,
     tags: &'a HashMap<String, String>,
+    request_metadata: &'a Value,
+    request_id: &'a str,
     extra_body: &'a UnfilteredInferenceExtraBody,
     extra_headers: &'a UnfilteredInferenceExtraHeaders,
     include_original_response: bool,
@@ -912,6 +943,8 @@ async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Er
         postgres_connection_info,
         primary_datastore,
         tags,
+        request_metadata,
+        request_id,
         extra_body,
         extra_headers,
         include_original_response,
@@ -946,8 +979,12 @@ async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Er
         prompt_cache_breakpoints: prompt_cache_breakpoints.to_vec(),
     });
 
+    let billing_client = inference_clients.http_client.clone();
+    let billing_tasks = inference_clients.deferred_tasks.clone();
+    let request_metadata_value = request_metadata.clone();
+    let request_id_value = request_id.to_string();
     if stream {
-        let deferred_tasks = inference_clients.deferred_tasks.clone();
+        let deferred_tasks = billing_tasks.clone();
         let result = variant
             .infer_stream(
                 resolved_input.clone(),
@@ -984,6 +1021,9 @@ async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Er
             input_messages: model_used_info.input_messages,
             previous_model_inference_results: model_used_info.previous_model_inference_results,
             tags: tags_for_observability_write(tags),
+            request_metadata: request_metadata_value,
+            request_id: request_id_value,
+            billing_client,
             tool_config: tool_config.clone(),
             dynamic_output_schema: output_schema.clone(),
             cached: model_used_info.cached,
@@ -1028,6 +1068,10 @@ async fn infer_variant(args: InferVariantArgs<'_>) -> Result<InferenceOutput, Er
             .await;
 
         let result = result?;
+
+        let billing_events =
+            crate::billing::events_for_result(&result, request_metadata, request_id);
+        crate::billing::dispatch_async(billing_client, &billing_tasks, billing_events);
 
         if !dryrun && config.gateway.observability.writes_enabled() {
             // Spawn a thread for a trailing write to ClickHouse so that it doesn't block the response
@@ -1514,6 +1558,22 @@ fn create_stream(
 
         yield Ok(prepare_response_chunk(&metadata, chunk));
 
+        // The stream has reached its terminal chunk, so usage is now complete.
+        // Schedule settlement delivery before the observability write and keep
+        // the response path independent from the external billing service.
+        if let Ok(billing_result) = collect_chunks_future.clone().await {
+            let billing_events = crate::billing::events_for_result(
+                &billing_result,
+                &metadata.request_metadata,
+                &metadata.request_id,
+            );
+            crate::billing::dispatch_async(
+                metadata.billing_client.clone(),
+                &deferred_tasks,
+                billing_events,
+            );
+        }
+
         if !metadata.dryrun && config.gateway.observability.writes_enabled() {
             // IMPORTANT: The following code will not be reached if the stream is interrupted.
             // Only do things that would be ok to skip in that case.
@@ -1540,6 +1600,9 @@ fn create_stream(
                 input_messages: _,
                 previous_model_inference_results,
                 tags,
+                request_metadata: _,
+                request_id: _,
+                billing_client: _,
                 tool_config,
                 dynamic_output_schema,
                 cached: _,
@@ -2586,6 +2649,9 @@ mod tests {
             input_messages: vec![],
             previous_model_inference_results: vec![],
             tags: HashMap::new(),
+            request_metadata: Value::Object(Default::default()),
+            request_id: "test-request".to_string(),
+            billing_client: TensorzeroHttpClient::new_testing().expect("test HTTP client"),
             tool_config: None,
             dynamic_output_schema: None,
             cached: false,
@@ -2658,6 +2724,9 @@ mod tests {
             input_messages: vec![],
             previous_model_inference_results: vec![],
             tags: HashMap::new(),
+            request_metadata: Value::Object(Default::default()),
+            request_id: "test-request".to_string(),
+            billing_client: TensorzeroHttpClient::new_testing().expect("test HTTP client"),
             tool_config: None,
             dynamic_output_schema: None,
             cached: false,
@@ -3056,6 +3125,9 @@ mod tests {
             input_messages: vec![],
             previous_model_inference_results: vec![],
             tags: HashMap::new(),
+            request_metadata: Value::Object(Default::default()),
+            request_id: "test-request".to_string(),
+            billing_client: TensorzeroHttpClient::new_testing().expect("test HTTP client"),
             tool_config: None,
             dynamic_output_schema: None,
             cached: false,
