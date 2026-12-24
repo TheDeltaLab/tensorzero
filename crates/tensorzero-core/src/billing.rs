@@ -26,6 +26,7 @@ pub struct SettlementBillingEvent {
     pub model_name: String,
     pub model_type: String,
     pub related_id: String,
+    pub usage_event_id: String,
     pub prompt_id: String,
     pub business_type: String,
     pub business_sub_type: String,
@@ -108,6 +109,7 @@ fn event_for_model(
     let input_tokens = i64::from(usage.input_tokens?);
     let output_tokens = i64::from(usage.output_tokens.unwrap_or_default());
     let model_invocation_id = model.id.to_string();
+    let usage_event_id = stable_usage_event_id(user_id, request_id, &model_invocation_id);
     let prompt_id = stable_prompt_id(user_id, request_id, &model_invocation_id);
     let mut request_metadata = metadata.clone();
     request_metadata.insert(
@@ -134,6 +136,7 @@ fn event_for_model(
             .to_string(),
         model_type: "llm".to_string(),
         related_id: related_id.to_string(),
+        usage_event_id,
         prompt_id,
         business_type: BUSINESS_TYPE.to_string(),
         business_sub_type: business_sub_type.to_string(),
@@ -150,6 +153,17 @@ fn event_for_model(
         provider: model.provider_type.to_string(),
         request_metadata: Value::Object(request_metadata),
     })
+}
+
+pub fn stable_usage_event_id(user_id: &str, request_id: &str, model_invocation_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"model-usage:v1|");
+    hasher.update(user_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(request_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(model_invocation_id.as_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 pub fn stable_prompt_id(user_id: &str, request_id: &str, model_invocation_id: &str) -> String {
