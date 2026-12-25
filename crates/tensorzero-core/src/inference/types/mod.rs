@@ -81,7 +81,7 @@ use crate::error::{Error, ErrorDetails, ErrorDetails::RateLimitMissingMaxTokens}
 use crate::function::FunctionConfigType;
 use crate::http::TensorzeroHttpClient;
 use crate::inference::types::resolved_input::{
-    LazyResolvedInput, LazyResolvedInputMessage, LazyResolvedInputMessageContent, write_file,
+    LazyResolvedInput, LazyResolvedInputMessage, LazyResolvedInputMessageContent,
     write_object_storage_file,
 };
 use crate::inference::types::storage::{StorageKind, StorageKindExt};
@@ -688,19 +688,7 @@ impl LazyResolvedInputMessageContent {
                     file_url: _,
                 } => {
                     let resolved_file = future.await?;
-                    let base64_file = Base64File::new(
-                        resolved_file.file.source_url.clone(),
-                        Some(resolved_file.file.mime_type.clone()),
-                        resolved_file.data.clone(),
-                        resolved_file.file.detail.clone(),
-                        resolved_file.file.filename.clone(),
-                    )?;
-                    write_file(
-                        object_store_info,
-                        base64_file,
-                        resolved_file.file.storage_path.clone(),
-                    )
-                    .await?;
+                    write_object_storage_file(object_store_info, &resolved_file).await?;
 
                     StoredInputMessageContent::File(Box::new(StoredFile(resolved_file.file)))
                 }
@@ -709,19 +697,7 @@ impl LazyResolvedInputMessageContent {
                 // We write the base64 data to object storage.
                 // The PendingObjectStoreFile wrapper type signals this write requirement.
                 LazyFile::Base64(pending) => {
-                    let base64_file = Base64File::new(
-                        pending.0.file.source_url.clone(),
-                        Some(pending.0.file.mime_type.clone()),
-                        pending.0.data.clone(),
-                        pending.0.file.detail.clone(),
-                        pending.0.file.filename.clone(),
-                    )?;
-                    write_file(
-                        object_store_info,
-                        base64_file,
-                        pending.0.file.storage_path.clone(),
-                    )
-                    .await?;
+                    write_object_storage_file(object_store_info, &pending.0).await?;
 
                     StoredInputMessageContent::File(Box::new(StoredFile(pending.0.file)))
                 }
