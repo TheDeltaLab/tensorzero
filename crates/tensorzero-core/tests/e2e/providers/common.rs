@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 #![expect(clippy::print_stdout)]
 use std::io::Cursor;
 use std::{collections::HashMap, net::SocketAddr};
@@ -8900,6 +8901,7 @@ pub async fn check_tool_use_multi_turn_inference_response(
                 id: "123456789".to_string(),
                 name: "get_temperature".to_string(),
                 result: "70".to_string(),
+                parts: vec![],
             })],
         },
     ];
@@ -9223,6 +9225,7 @@ pub async fn test_tool_multi_turn_streaming_inference_request_with_provider(
                 id: "123456789".to_string(),
                 name: "get_temperature".to_string(),
                 result: "30".to_string(),
+                parts: vec![],
             })],
         },
     ];

@@ -31,8 +31,8 @@ use crate::providers::openai::PROVIDER_TYPE;
 use crate::providers::openai::ReasoningFieldName;
 use crate::providers::openai::SystemOrDeveloper;
 use crate::providers::openai::lowest_effort_instead_of_none;
-use crate::providers::openai::prepare_file_message;
 use crate::providers::openai::prepare_system_or_developer_message_helper;
+use crate::providers::openai::{prepare_file_message, prepare_tool_result_parts};
 use tensorzero_error::{Error, ErrorDetails, warn_discarded_thought_block};
 use tensorzero_inference_types::raw_usage_entries_from_value;
 use tensorzero_inference_types::{
@@ -797,7 +797,15 @@ impl OpenAIResponsesInput<'_> {
 #[derive(Clone, Deserialize, Serialize, Debug)]
 pub struct OpenAIResponsesFunctionCallOutput<'a> {
     call_id: Cow<'a, str>,
-    output: Cow<'a, str>,
+    output: OpenAIResponsesToolOutput<'a>,
+}
+
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(untagged)]
+pub enum OpenAIResponsesToolOutput<'a> {
+    Text(Cow<'a, str>),
+    /// A tool result that contains files
+    Parts(Vec<OpenAIResponsesInputMessageContent<'a>>),
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -1139,6 +1147,34 @@ pub(super) async fn tensorzero_to_openai_responses_messages<'a>(
     }
 }
 
+/// Spells a text or file block from the Chat Completions types the Responses way.
+fn to_responses_input_content(
+    block: OpenAIContentBlock<'_>,
+) -> Result<OpenAIResponsesInputMessageContent<'_>, Error> {
+    match block {
+        OpenAIContentBlock::Text { text } => Ok(OpenAIResponsesInputMessageContent::InputText {
+            text,
+            prompt_cache_breakpoint: None,
+        }),
+        OpenAIContentBlock::ImageUrl { image_url } => {
+            Ok(OpenAIResponsesInputMessageContent::InputImage {
+                image_url: Cow::Owned(image_url.url),
+                detail: image_url.detail,
+            })
+        }
+        OpenAIContentBlock::File { file } => {
+            Ok(OpenAIResponsesInputMessageContent::InputFile { file })
+        }
+        OpenAIContentBlock::InputAudio { .. } | OpenAIContentBlock::Unknown { .. } => {
+            Err(Error::new(ErrorDetails::InternalError {
+                message: format!(
+                    "`prepare_file_message` produced an unexpected content block. {IMPOSSIBLE_ERROR_MESSAGE}"
+                ),
+            }))
+        }
+    }
+}
+
 async fn tensorzero_to_openai_responses_user_messages<'a>(
     content_blocks: &'a [ContentBlock],
     messages_config: OpenAIMessagesConfig<'_>,
@@ -1167,10 +1203,21 @@ async fn tensorzero_to_openai_responses_user_messages<'a>(
                 }));
             }
             ContentBlock::ToolResult(tool_result) => {
+                let output = if tool_result.parts.is_empty() {
+                    OpenAIResponsesToolOutput::Text(Cow::Borrowed(&tool_result.result))
+                } else {
+                    OpenAIResponsesToolOutput::Parts(
+                        prepare_tool_result_parts(tool_result, messages_config)
+                            .await?
+                            .into_iter()
+                            .map(to_responses_input_content)
+                            .collect::<Result<_, _>>()?,
+                    )
+                };
                 messages.push(OpenAIResponsesInput::Known(
                     OpenAIResponsesInputInner::FunctionCallOutput(
                         OpenAIResponsesFunctionCallOutput {
-                            output: Cow::Borrowed(&tool_result.result),
+                            output,
                             call_id: Cow::Borrowed(&tool_result.id),
                         },
                     ),
@@ -1178,38 +1225,13 @@ async fn tensorzero_to_openai_responses_user_messages<'a>(
             }
             ContentBlock::File(file) => {
                 let content_block = prepare_file_message(file, messages_config).await?;
-                match content_block {
-                    OpenAIContentBlock::ImageUrl { image_url } => {
-                        messages.push(OpenAIResponsesInput::Known(
-                            OpenAIResponsesInputInner::Message(OpenAIResponsesInputMessage {
-                                id: None,
-                                role: "user",
-                                content: vec![OpenAIResponsesInputMessageContent::InputImage {
-                                    image_url: Cow::Owned(image_url.url),
-                                    detail: image_url.detail,
-                                }],
-                            }),
-                        ));
-                    }
-                    OpenAIContentBlock::File { file } => {
-                        messages.push(OpenAIResponsesInput::Known(
-                            OpenAIResponsesInputInner::Message(OpenAIResponsesInputMessage {
-                                id: None,
-                                role: "user",
-                                content: vec![OpenAIResponsesInputMessageContent::InputFile {
-                                    file,
-                                }],
-                            }),
-                        ));
-                    }
-                    _ => {
-                        return Err(Error::new(ErrorDetails::InternalError {
-                            message: format!(
-                                "`prepare_file_message` produced an unexpected content block. {IMPOSSIBLE_ERROR_MESSAGE}"
-                            ),
-                        }));
-                    }
-                }
+                messages.push(OpenAIResponsesInput::Known(
+                    OpenAIResponsesInputInner::Message(OpenAIResponsesInputMessage {
+                        id: None,
+                        role: "user",
+                        content: vec![to_responses_input_content(content_block)?],
+                    }),
+                ));
             }
             ContentBlock::Thought(thought) => {
                 warn_discarded_thought_block(messages_config.provider_type, thought);
@@ -2081,11 +2103,12 @@ pub(super) fn openai_responses_to_tensorzero_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::test_helpers::MULTI_TOOL_CONFIG;
+    use crate::providers::test_helpers::{MULTI_TOOL_CONFIG, picture_tool_result_message};
     use googletest::assert_that;
     use googletest::expect_that;
     use googletest::gtest;
     use googletest::matchers::{container_eq, eq, none, some};
+    use googletest_matchers::matches_json_literal;
     use std::time::Duration;
     use tensorzero_inference_types::{AllowedTools, AllowedToolsChoice, ProviderToolCallConfig};
     use uuid::Uuid;
@@ -2134,7 +2157,34 @@ mod tests {
             name: "get_weather".to_string(),
             result: "sunny".to_string(),
             id: id.to_string(),
+            parts: vec![],
         })
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_tool_result_with_picture_is_sent_as_output_parts() {
+        let message = picture_tool_result_message();
+        let items = tensorzero_to_openai_responses_messages(
+            &message,
+            responses_messages_config(PROVIDER_TYPE),
+        )
+        .await
+        .expect("a tool result with a picture should convert");
+        expect_that!(
+            serde_json::to_value(&items).expect("items should serialize"),
+            matches_json_literal!([
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_text", "text": "before"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+                        {"type": "input_text", "text": "after"}
+                    ]
+                }
+            ])
+        );
     }
 
     #[gtest]
@@ -2471,7 +2521,7 @@ mod tests {
             OpenAIResponsesInput::Known(OpenAIResponsesInputInner::FunctionCallOutput(
                 OpenAIResponsesFunctionCallOutput {
                     call_id: Cow::Owned("call_1".to_string()),
-                    output: Cow::Owned("sunny".to_string()),
+                    output: OpenAIResponsesToolOutput::Text(Cow::Owned("sunny".to_string())),
                 },
             ))
         };

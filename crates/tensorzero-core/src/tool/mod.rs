@@ -33,7 +33,7 @@ pub use tensorzero_inference_types::{
 };
 pub use tensorzero_types::InferenceResponseToolCall;
 // Re-export tool wire types from tensorzero-types
-pub use tensorzero_types::{ToolCall, ToolCallWrapper, ToolChoice, ToolResult};
+pub use tensorzero_types::{ToolCall, ToolCallWrapper, ToolChoice, ToolResult, ToolResultPart};
 
 // Extension traits for tool types
 pub use wire::{ToolCallExt, ToolResultExt};

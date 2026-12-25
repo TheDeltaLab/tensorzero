@@ -22,13 +22,28 @@ use tensorzero_inference_types::{
     ProviderInferenceResponseChunk, {FileUrl, LazyFile},
     {ProviderBatchInferenceOutput, ProviderBatchInferenceResponse},
 };
-use tensorzero_types::ApiType;
+use tensorzero_types::{ApiType, ToolResult};
 
 pub struct JsonlBatchFileInfo {
     pub provider_type: String,
     pub raw_request: String,
     pub raw_response: String,
     pub file_id: String,
+}
+
+/// For providers whose request format we don't send tool result files in yet.
+/// Failing is better than leaving the files out: the model would answer without them.
+pub(crate) fn reject_tool_result_files(
+    tool_result: &ToolResult,
+    provider_type: &str,
+) -> Result<(), Error> {
+    if tool_result.files().next().is_some() {
+        return Err(Error::new(ErrorDetails::UnsupportedContentBlockType {
+            content_block_type: "file in a tool result".to_string(),
+            provider_type: provider_type.to_string(),
+        }));
+    }
+    Ok(())
 }
 
 /// Walks the `std::error::Error::source()` chain and produces a single string of the form

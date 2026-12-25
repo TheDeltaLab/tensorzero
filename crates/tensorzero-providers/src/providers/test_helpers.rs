@@ -14,9 +14,14 @@ use std::sync::Arc;
 use lazy_static::lazy_static;
 use serde_json::json;
 use tensorzero_inference_types::{
-    AllowedTools, FunctionToolDef, OpenAICustomTool, ProviderTool, ProviderToolCallConfig,
+    AllowedTools, ContentBlock, FunctionToolDef, OpenAICustomTool, ProviderTool,
+    ProviderToolCallConfig, RequestMessage,
 };
-use tensorzero_types::ToolChoice;
+use tensorzero_types::storage::{StorageKind, StoragePath};
+use tensorzero_types::{
+    File, ObjectStorageFile, ObjectStoragePointer, Role, Text, ToolChoice, ToolResult,
+    ToolResultPart,
+};
 
 use crate::jsonschema_util::JSONSchema;
 
@@ -213,5 +218,39 @@ pub fn get_temperature_tool_config() -> ToolCallConfig {
         tool_choice: ToolChoice::Specific("get_temperature".to_string()),
         parallel_tool_calls: Some(false),
         ..ToolCallConfig::with_tools_available(vec![weather_tool], vec![])
+    }
+}
+
+/// A tool that returned text, a picture and more text.
+pub fn picture_tool_result_message() -> RequestMessage {
+    let text = |text: &str| {
+        ToolResultPart::Text(Text {
+            text: text.to_string(),
+        })
+    };
+    RequestMessage {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult(ToolResult {
+            name: "image_view".to_string(),
+            result: "before\nafter".to_string(),
+            id: "call_1".to_string(),
+            parts: vec![
+                text("before"),
+                ToolResultPart::File(Box::new(File::ObjectStorage(ObjectStorageFile {
+                    file: ObjectStoragePointer {
+                        source_url: None,
+                        mime_type: mime::IMAGE_PNG,
+                        storage_path: StoragePath {
+                            kind: StorageKind::Disabled,
+                            path: object_store::path::Path::from("dummy-path"),
+                        },
+                        detail: None,
+                        filename: None,
+                    },
+                    data: "aGVsbG8=".to_string(),
+                }))),
+                text("after"),
+            ],
+        })],
     }
 }

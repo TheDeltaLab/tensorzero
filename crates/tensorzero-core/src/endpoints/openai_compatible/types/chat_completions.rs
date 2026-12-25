@@ -38,7 +38,7 @@ use crate::inference::types::{
     RawText, Role, System, Template, Text, Thought, Unknown, current_timestamp,
 };
 use crate::serde_util::is_none_or_empty;
-use crate::tool::{ProviderTool, ToolResult};
+use crate::tool::{ProviderTool, ToolResult, ToolResultPart};
 use crate::variant::JsonMode;
 use tensorzero_inference_types::PromptCacheBreakpoint;
 use tensorzero_inference_types::tool::DynamicToolParams;
@@ -714,41 +714,11 @@ pub fn openai_messages_to_input(
                 // This ensures that parallel tool call results can be passed through properly to providers
                 // (e.g. AWS Bedrock) that require parallel tool call results to occur in the same
                 // `Role::User` message.
-                let mut tool_results = Vec::new();
-                let name = tool_call_id_to_name
-                    .get(&msg.tool_call_id)
-                    .ok_or_else(|| {
-                        Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
-                            message: "tool call id not found".to_string(),
-                        })
-                    })?
-                    .to_string();
-                tool_results.push(InputMessageContent::ToolResult(ToolResult {
-                    id: msg.tool_call_id,
-                    name,
-                    result: msg.content.unwrap_or_default().to_string(),
-                }));
-
-                while let Some(message) = iter.peek() {
-                    if let OpenAICompatibleMessage::Tool(tool_result) = message {
-                        let name = tool_call_id_to_name
-                            .get(&tool_result.tool_call_id)
-                            .ok_or_else(|| {
-                                Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
-                                    message: "tool call id not found".to_string(),
-                                })
-                            })?
-                            .to_string();
-                        tool_results.push(InputMessageContent::ToolResult(ToolResult {
-                            id: tool_result.tool_call_id.clone(),
-                            name,
-                            result: tool_result.content.clone().unwrap_or_default().to_string(),
-                        }));
-                        // Consume the tool result that we just peeked
-                        iter.next();
-                    } else {
-                        break;
-                    }
+                let mut tool_results = vec![convert_tool_message(msg, &tool_call_id_to_name)?];
+                while let Some(OpenAICompatibleMessage::Tool(msg)) =
+                    iter.next_if(|message| matches!(message, OpenAICompatibleMessage::Tool(_)))
+                {
+                    tool_results.push(convert_tool_message(msg, &tool_call_id_to_name)?);
                 }
                 messages.push(InputMessage {
                     role: Role::User,
@@ -762,6 +732,70 @@ pub fn openai_messages_to_input(
         system: system_message,
         messages,
     })
+}
+
+/// Whether the content of a tool message has pictures, all sent as base64 data.
+/// A picture given by its web address is not fetched here and stays text.
+pub(super) fn has_base64_pictures(content: &Value) -> bool {
+    let Value::Array(parts) = content else {
+        return false;
+    };
+    let mut pictures = parts
+        .iter()
+        .filter(|part| part["type"] == "image_url")
+        .peekable();
+    pictures.peek().is_some()
+        && pictures.all(|part| {
+            part["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:"))
+        })
+}
+
+fn convert_tool_message(
+    msg: OpenAICompatibleToolMessage,
+    tool_call_id_to_name: &HashMap<String, String>,
+) -> Result<InputMessageContent, Error> {
+    let name = tool_call_id_to_name
+        .get(&msg.tool_call_id)
+        .ok_or_else(|| {
+            Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+                message: "tool call id not found".to_string(),
+            })
+        })?
+        .to_string();
+    let content = msg.content.unwrap_or_default();
+    if !has_base64_pictures(&content) {
+        return Ok(InputMessageContent::ToolResult(ToolResult {
+            id: msg.tool_call_id,
+            name,
+            result: content.to_string(),
+            parts: vec![],
+        }));
+    }
+
+    let mut texts = Vec::new();
+    let mut parts = Vec::new();
+    for block in convert_openai_message_content("user".to_string(), content)? {
+        match block {
+            InputMessageContent::Text(text) => {
+                texts.push(text.text.clone());
+                parts.push(ToolResultPart::Text(text));
+            }
+            InputMessageContent::File(file) => parts.push(ToolResultPart::File(Box::new(file))),
+            _ => {
+                return Err(Error::new(ErrorDetails::InvalidOpenAICompatibleRequest {
+                    message: "a tool result can only contain text and files".to_string(),
+                }));
+            }
+        }
+    }
+    Ok(InputMessageContent::ToolResult(ToolResult {
+        id: msg.tool_call_id,
+        name,
+        result: texts.join("\n"),
+        parts,
+    }))
 }
 
 pub fn convert_openai_message_content(
@@ -1228,12 +1262,14 @@ mod tests {
                         InputMessageContent::ToolResult(ToolResult {
                             name: "test_tool".to_string(),
                             result: "\"Tool result 1\"".to_string(),
-                            id: "1".to_string()
+                            id: "1".to_string(),
+                            parts: vec![],
                         }),
                         InputMessageContent::ToolResult(ToolResult {
                             name: "test_tool".to_string(),
                             result: "\"Tool result 2\"".to_string(),
-                            id: "2".to_string()
+                            id: "2".to_string(),
+                            parts: vec![],
                         })
                     ]
                 },
@@ -1248,7 +1284,8 @@ mod tests {
                     content: vec![InputMessageContent::ToolResult(ToolResult {
                         name: "test_tool".to_string(),
                         result: "\"Tool result 3\"".to_string(),
-                        id: "3".to_string()
+                        id: "3".to_string(),
+                        parts: vec![],
                     })]
                 },
                 InputMessage {

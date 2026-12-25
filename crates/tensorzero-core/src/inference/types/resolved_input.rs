@@ -9,7 +9,7 @@ use object_store::{PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Base64File, ObjectStorageFile, RawText, Role, System, Text, Thought, Unknown,
+    Base64File, File, ObjectStorageFile, RawText, Role, System, Text, Thought, Unknown,
     storage::StoragePath,
 };
 use crate::config::{Config, ObjectStoreInfo};
@@ -127,6 +127,21 @@ pub async fn write_file(
     Ok(())
 }
 
+/// Writes a file that already has its `storage_path` to the object store.
+pub async fn write_object_storage_file(
+    object_store: &Option<ObjectStoreInfo>,
+    resolved: &ObjectStorageFile,
+) -> Result<(), Error> {
+    let raw = Base64File::new(
+        resolved.file.source_url.clone(),
+        Some(resolved.file.mime_type.clone()),
+        resolved.data.clone(),
+        resolved.file.detail.clone(),
+        resolved.file.filename.clone(),
+    )?;
+    write_file(object_store, raw, resolved.file.storage_path.clone()).await
+}
+
 /// Produces a `StoredInput` from a `ResolvedInput` by discarding the data for any nested `File`s.
 /// The data can be recovered later by re-fetching from the object store using `StoredInput::reresolve`.
 impl ResolvedInput {
@@ -166,28 +181,23 @@ impl ResolvedInput {
         let mut futures = Vec::new();
         for message in self.messages {
             for content_block in message.content {
-                if let ResolvedInputMessageContent::File(resolved) = content_block {
-                    let raw = match Base64File::new(
-                        resolved.file.source_url.clone(),
-                        Some(resolved.file.mime_type.clone()),
-                        resolved.data.clone(),
-                        resolved.file.detail.clone(),
-                        resolved.file.filename.clone(),
-                    ) {
-                        Ok(file) => file,
-                        Err(e) => {
-                            tracing::error!(
-                                "Failed to create Base64File from ObjectStorageFile: {e:?}"
-                            );
-                            continue;
-                        }
-                    };
-                    let storage_path = resolved.file.storage_path.clone();
-
+                let files = match content_block {
+                    ResolvedInputMessageContent::File(resolved) => vec![*resolved],
+                    ResolvedInputMessageContent::ToolResult(tool_result) => tool_result
+                        .files()
+                        .filter_map(|file| match file {
+                            File::ObjectStorage(resolved) => Some(resolved.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => continue,
+                };
+                for resolved in files {
                     futures.push(
-                        (async {
+                        (async move {
                             if let Err(e) =
-                                write_file(&config.object_store_info, raw, storage_path).await
+                                write_object_storage_file(&config.object_store_info, &resolved)
+                                    .await
                             {
                                 tracing::error!("Failed to write image to object store: {e:?}");
                             }
@@ -329,7 +339,7 @@ impl ResolvedInputMessageContent {
                 StoredInputMessageContent::ToolCall(tool_call)
             }
             ResolvedInputMessageContent::ToolResult(tool_result) => {
-                StoredInputMessageContent::ToolResult(tool_result)
+                StoredInputMessageContent::ToolResult(tool_result.without_file_data())
             }
             ResolvedInputMessageContent::RawText(raw_text) => {
                 StoredInputMessageContent::RawText(raw_text)

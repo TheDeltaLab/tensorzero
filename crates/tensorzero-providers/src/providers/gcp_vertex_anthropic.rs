@@ -1170,6 +1170,7 @@ mod tests {
                     id: "tool_call_id".to_string(),
                     name: "test_tool_name".to_string(),
                     result: "tool_response".to_string(),
+                    parts: vec![],
                 })],
             },
         ];

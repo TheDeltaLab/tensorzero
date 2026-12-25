@@ -17,6 +17,7 @@ use url::Url;
 
 use crate::providers::helpers::{
     inject_extra_request_data_and_send, inject_extra_request_data_and_send_eventsource,
+    reject_tool_result_files,
 };
 use tensorzero_error::{
     DelayedError, DisplayOrDebugGateway, Error, ErrorDetails, warn_discarded_unknown_chunk,
@@ -754,14 +755,17 @@ impl<'a> AnthropicMessageContent<'a> {
                     },
                 )))
             }
-            ContentBlock::ToolResult(tool_result) => Ok(Some(FlattenUnknown::Normal(
-                AnthropicMessageContent::ToolResult {
-                    tool_use_id: &tool_result.id,
-                    content: vec![AnthropicMessageContent::Text {
-                        text: &tool_result.result,
-                    }],
-                },
-            ))),
+            ContentBlock::ToolResult(tool_result) => {
+                reject_tool_result_files(tool_result, provider_type)?;
+                Ok(Some(FlattenUnknown::Normal(
+                    AnthropicMessageContent::ToolResult {
+                        tool_use_id: &tool_result.id,
+                        content: vec![AnthropicMessageContent::Text {
+                            text: &tool_result.result,
+                        }],
+                    },
+                )))
+            }
             ContentBlock::File(file) => match &**file {
                 LazyFile::Url {
                     file_url:
@@ -1828,12 +1832,15 @@ mod tests {
     use std::collections::HashMap;
 
     use futures::FutureExt;
+    use googletest::prelude::*;
     use serde_json::json;
     use url::Url;
     use uuid::Uuid;
 
     use super::*;
-    use crate::providers::test_helpers::WEATHER_PROVIDER_TOOL_CONFIG;
+    use crate::providers::test_helpers::{
+        WEATHER_PROVIDER_TOOL_CONFIG, picture_tool_result_message,
+    };
     use crate::utils::testing::capture_logs;
     use tensorzero_inference_types::FunctionToolDef;
     use tensorzero_inference_types::{ContentBlock, ModelInferenceRequestJsonMode};
@@ -2028,6 +2035,7 @@ mod tests {
                 id: "test_tool_call_id".to_string(),
                 name: "test_tool_name".to_string(),
                 result: "test_tool_response".to_string(),
+                parts: vec![],
             })],
         };
         let anthropic_message = AnthropicMessage::from_request_message(
@@ -2052,6 +2060,24 @@ mod tests {
                     }
                 )],
             }
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_tool_result_with_picture_is_rejected() {
+        let result = AnthropicMessage::from_request_message(
+            &picture_tool_result_message(),
+            AnthropicMessagesConfig {
+                fetch_and_encode_input_files_before_inference: false,
+            },
+            PROVIDER_TYPE,
+        )
+        .await
+        .map(|_| ());
+        expect_that!(
+            result,
+            err(displays_as(contains_substring("file in a tool result")))
         );
     }
 

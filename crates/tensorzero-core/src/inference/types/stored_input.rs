@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 use crate::client::{File, InputMessage, InputMessageContent};
 use crate::config::Config;
 use crate::endpoints::object_storage::get_object;
@@ -276,7 +277,16 @@ impl StoredInputMessageContent {
             StoredInputMessageContent::ToolCall(tool_call) => {
                 Ok(ResolvedInputMessageContent::ToolCall(tool_call))
             }
-            StoredInputMessageContent::ToolResult(tool_result) => {
+            StoredInputMessageContent::ToolResult(mut tool_result) => {
+                for file in tool_result.files_mut() {
+                    if let File::ObjectStoragePointer(pointer) = file {
+                        let data = resolver.resolve(pointer.storage_path.clone()).await?;
+                        *file = File::ObjectStorage(ObjectStorageFile {
+                            file: pointer.clone(),
+                            data,
+                        });
+                    }
+                }
                 Ok(ResolvedInputMessageContent::ToolResult(tool_result))
             }
             StoredInputMessageContent::RawText(raw_text) => {

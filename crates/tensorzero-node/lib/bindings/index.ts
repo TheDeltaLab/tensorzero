@@ -254,6 +254,7 @@ export * from "./ToolChoice";
 export * from "./ToolConfig";
 export * from "./ToolFailure";
 export * from "./ToolResult";
+export * from "./ToolResultPart";
 export * from "./TriggerCleanupRunResponse";
 export * from "./UiConfig";
 export * from "./UiModelAlias";

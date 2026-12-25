@@ -524,6 +524,7 @@ fn convert_block(block: AnthropicContentBlock) -> Result<Option<InputMessageCont
                 id: tool_use_id,
                 name: String::new(),
                 result,
+                parts: vec![],
             })
         }
         AnthropicContentBlock::Thinking {

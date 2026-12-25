@@ -55,7 +55,9 @@ use serde::{Deserialize, Serialize};
 pub use snapshot::SnapshotHash;
 pub use storage::{StorageKind, StoragePath};
 use tensorzero_derive::TensorZeroDeserialize;
-pub use tool::{InferenceResponseToolCall, ToolCall, ToolCallWrapper, ToolChoice, ToolResult};
+pub use tool::{
+    InferenceResponseToolCall, ToolCall, ToolCallWrapper, ToolChoice, ToolResult, ToolResultPart,
+};
 pub use tool_error::ToolError;
 pub use tool_failure::{NonControlToolError, ToolFailure};
 pub use tool_handle::ToolHandle;

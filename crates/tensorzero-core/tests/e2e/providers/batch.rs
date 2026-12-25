@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 #![expect(clippy::print_stdout)]
 /// This file contains 3 types of test for batch inference:
 /// 1. Start a batch inference. Should do whatever is necessary for a provider to start a batch inference for a particular kind of inference
@@ -2662,12 +2663,10 @@ pub async fn test_multi_turn_parallel_tool_use_batch_inference_request_with_prov
             content: vec![StoredContentBlock::ToolResult(ToolResult {
                 name: "get_temperature".to_string(),
                 result: "70".to_string(),
-                id: "1234".to_string(),
-            }), StoredContentBlock::ToolResult(ToolResult {
+                id: "1234".to_string(), parts: vec![], }), StoredContentBlock::ToolResult(ToolResult {
                 name: "get_humidity".to_string(),
                 result: "30".to_string(),
-                id: "5678".to_string(),
-            })],
+                id: "5678".to_string(), parts: vec![], })],
         },
     ];
     assert_eq!(input_messages, expected_input_messages);
@@ -2880,6 +2879,7 @@ pub async fn test_tool_multi_turn_batch_inference_request_with_provider(provider
                 name: "get_temperature".to_string(),
                 result: "70".to_string(),
                 id: "123456789".to_string(),
+                parts: vec![],
             })],
         },
     ];

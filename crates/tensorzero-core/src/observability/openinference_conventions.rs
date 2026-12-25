@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 //! Emitters for OpenInference semantic-conventions span attributes that use
 //! flattened indexed keys (e.g. `llm.input_messages.{i}.message.role`), which
 //! the OpenTelemetry attribute model can't express as a single composite value.
@@ -233,6 +234,7 @@ mod tests {
                     id: "call_1".to_string(),
                     name: "get_weather".to_string(),
                     result: r#"{"temp":57}"#.to_string(),
+                    parts: vec![],
                 })],
             }],
         ));
@@ -264,6 +266,7 @@ mod tests {
                         id: "call_1".to_string(),
                         name: "foo".to_string(),
                         result: "ok".to_string(),
+                        parts: vec![],
                     }),
                 ],
             }],

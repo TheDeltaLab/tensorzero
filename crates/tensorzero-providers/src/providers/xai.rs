@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::providers::helpers::{
     inject_extra_request_data_and_send, inject_extra_request_data_and_send_eventsource,
+    reject_tool_result_files,
 };
 use crate::providers::openai::{
     OpenAIMessagesConfig, OpenAIResponseChoice, ReasoningFieldName, StreamOptions, get_chat_url,
@@ -437,6 +438,7 @@ async fn tensorzero_to_xai_user_messages<'a>(
                 }));
             }
             ContentBlock::ToolResult(tool_result) => {
+                reject_tool_result_files(tool_result, PROVIDER_TYPE)?;
                 // First, flush any accumulated user content
                 if !user_content_blocks.is_empty() {
                     messages.push(XAIRequestMessage::User(XAIUserRequestMessage {
