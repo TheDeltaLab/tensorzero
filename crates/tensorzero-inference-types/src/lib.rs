@@ -455,6 +455,14 @@ pub fn sanitize_raw_request(input_messages: &[RequestMessage], mut raw_request: 
                     raw_request = raw_request.replace(data, &format!("<TENSORZERO_FILE_{i}>"));
                     i += 1;
                 }
+            } else if let ContentBlock::ToolResult(tool_result) = content {
+                for file in tool_result.files() {
+                    if let tensorzero_types::File::ObjectStorage(resolved) = file {
+                        raw_request =
+                            raw_request.replace(&resolved.data, &format!("<TENSORZERO_FILE_{i}>"));
+                        i += 1;
+                    }
+                }
             }
         }
     }

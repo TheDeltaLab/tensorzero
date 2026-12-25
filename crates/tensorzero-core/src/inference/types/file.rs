@@ -250,10 +250,11 @@ pub use tensorzero_inference_types::{mime_type_to_audio_format, mime_type_to_ext
 mod tests {
     use crate::inference::types::{
         ContentBlock, RequestMessage, Role,
-        file::{ObjectStorageFile, ObjectStoragePointer},
+        file::{File, ObjectStorageFile, ObjectStoragePointer},
         resolved_input::LazyFile,
         storage::{StorageKind, StoragePath},
     };
+    use crate::tool::{ToolResult, ToolResultPart};
     use tensorzero_inference_types::sanitize_raw_request;
 
     #[test]
@@ -372,6 +373,41 @@ mod tests {
             // Each occurrence of the file data should be replaced with the first matching file content block
             "First <TENSORZERO_FILE_0> then <TENSORZERO_FILE_1> then <TENSORZERO_FILE_3>"
                 .to_string()
+        );
+    }
+
+    #[test]
+    fn test_sanitize_picture_in_tool_result() {
+        let tool_result = ToolResult {
+            name: "image_view".to_string(),
+            result: String::new(),
+            id: "call_1".to_string(),
+            parts: vec![ToolResultPart::File(Box::new(File::ObjectStorage(
+                ObjectStorageFile {
+                    file: ObjectStoragePointer {
+                        source_url: None,
+                        mime_type: mime::IMAGE_PNG,
+                        storage_path: StoragePath {
+                            kind: StorageKind::Disabled,
+                            path: object_store::path::Path::from("my-image-path"),
+                        },
+                        detail: None,
+                        filename: None,
+                    },
+                    data: "my-image-data".to_string(),
+                },
+            )))],
+        };
+
+        assert_eq!(
+            sanitize_raw_request(
+                &[RequestMessage {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult(tool_result)],
+                }],
+                "data:image/png;base64,my-image-data".to_string(),
+            ),
+            "data:image/png;base64,<TENSORZERO_FILE_0>"
         );
     }
 
