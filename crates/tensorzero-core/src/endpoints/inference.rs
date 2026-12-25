@@ -418,12 +418,15 @@ pub async fn inference(
     if !params.request_metadata.is_object() {
         params.request_metadata = Value::Object(Default::default());
     }
-    if let Some(model_name) = &params.model_name
-        && let Some(metadata) = params.request_metadata.as_object_mut()
-    {
+    if let Some(metadata) = params.request_metadata.as_object_mut() {
         metadata
-            .entry("model_name")
-            .or_insert_with(|| Value::String(model_name.clone()));
+            .entry("request_id")
+            .or_insert_with(|| Value::String(request_id));
+        if let Some(model_name) = &params.model_name {
+            metadata
+                .entry("model_name")
+                .or_insert_with(|| Value::String(model_name.clone()));
+        }
     }
 
     // Retrieve or generate the episode ID
