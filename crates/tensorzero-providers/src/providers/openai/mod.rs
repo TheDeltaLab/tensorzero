@@ -33,7 +33,8 @@ use crate::providers::openai::responses::{
     get_responses_url,
 };
 use tensorzero_error::{
-    DelayedError, DisplayOrDebugGateway, Error, ErrorDetails, warn_discarded_thought_block,
+    DelayedError, DisplayOrDebugGateway, Error, ErrorDetails, IMPOSSIBLE_ERROR_MESSAGE,
+    warn_discarded_thought_block,
 };
 use tensorzero_http::TensorzeroHttpClient;
 use tensorzero_inference_types::EmbeddingEncodingFormat;
@@ -68,7 +69,7 @@ use tensorzero_types::{Role, Text, Thought, Unknown};
 
 use tensorzero_inference_types::tool::FunctionTool;
 use tensorzero_inference_types::{OpenAICustomTool, ToolCallChunk, ToolConfigRef};
-use tensorzero_types::{ToolCall, ToolChoice};
+use tensorzero_types::{File, ToolCall, ToolChoice, ToolResult, ToolResultPart};
 
 use super::helpers::{JsonlBatchFileInfo, parse_jsonl_batch_file};
 use tensorzero_inference_types::provider_trait::TensorZeroEventError;
@@ -1945,8 +1946,16 @@ pub struct OpenAIAssistantRequestMessage<'a> {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OpenAIToolRequestMessage<'a> {
-    pub content: &'a str,
+    pub content: OpenAIToolContent<'a>,
     pub tool_call_id: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum OpenAIToolContent<'a> {
+    Text(&'a str),
+    /// A tool result that contains files
+    Parts(Vec<OpenAIContentBlock<'a>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2003,7 +2012,12 @@ impl OpenAIRequestMessage<'_> {
                     false
                 }
             }
-            OpenAIRequestMessage::Tool(msg) => msg.content.to_lowercase().contains(value),
+            OpenAIRequestMessage::Tool(msg) => match &msg.content {
+                OpenAIToolContent::Text(text) => text.to_lowercase().contains(value),
+                OpenAIToolContent::Parts(parts) => parts.iter().any(|part| {
+                    matches!(part, OpenAIContentBlock::Text { text } if text.to_lowercase().contains(value))
+                }),
+            },
         }
     }
 }
@@ -2466,6 +2480,33 @@ pub(super) async fn prepare_file_message(
     }
 }
 
+/// Converts everything a tool returned, in order, for a tool result that contains files.
+pub(super) async fn prepare_tool_result_parts<'a>(
+    tool_result: &'a ToolResult,
+    messages_config: OpenAIMessagesConfig<'_>,
+) -> Result<Vec<OpenAIContentBlock<'a>>, Error> {
+    let mut parts = Vec::with_capacity(tool_result.parts.len());
+    for part in &tool_result.parts {
+        parts.push(match part {
+            ToolResultPart::Text(Text { text }) => OpenAIContentBlock::Text {
+                text: Cow::Borrowed(text),
+            },
+            ToolResultPart::File(file) => {
+                let File::ObjectStorage(file) = &**file else {
+                    return Err(Error::new(ErrorDetails::InternalError {
+                        message: format!(
+                            "A file in a tool result reached the provider without its data. {IMPOSSIBLE_ERROR_MESSAGE}"
+                        ),
+                    }));
+                };
+                prepare_file_message(&LazyFile::ObjectStorage(file.clone()), messages_config)
+                    .await?
+            }
+        });
+    }
+    Ok(parts)
+}
+
 async fn tensorzero_to_openai_user_messages<'a>(
     content_blocks: &'a [ContentBlock],
     messages_config: OpenAIMessagesConfig<'a>,
@@ -2488,8 +2529,15 @@ async fn tensorzero_to_openai_user_messages<'a>(
                 }));
             }
             ContentBlock::ToolResult(tool_result) => {
+                let content = if tool_result.parts.is_empty() {
+                    OpenAIToolContent::Text(&tool_result.result)
+                } else {
+                    OpenAIToolContent::Parts(
+                        prepare_tool_result_parts(tool_result, messages_config).await?,
+                    )
+                };
                 messages.push(OpenAIRequestMessage::Tool(OpenAIToolRequestMessage {
-                    content: &tool_result.result,
+                    content,
                     tool_call_id: &tool_result.id,
                 }));
             }
@@ -3784,13 +3832,14 @@ mod tests {
     use base64::prelude::*;
     use futures::FutureExt;
     use googletest::prelude::*;
+    use googletest_matchers::matches_json_literal;
     use serde_json::json;
     use std::borrow::Cow;
 
     use crate::providers::test_helpers::ToolCallConfig;
     use crate::providers::test_helpers::{
         MULTI_PROVIDER_TOOL_CONFIG, MULTI_TOOL_CONFIG, QUERY_TOOL, WEATHER_PROVIDER_TOOL_CONFIG,
-        WEATHER_TOOL, WEATHER_TOOL_CONFIG,
+        WEATHER_TOOL, WEATHER_TOOL_CONFIG, picture_tool_result_message,
     };
     use crate::utils::testing::capture_logs;
     use tensorzero_inference_types::{FinishReason, PendingObjectStoreFile, RequestMessage};
@@ -4955,6 +5004,38 @@ mod tests {
         assert!(tools.is_none());
         assert!(tool_choice.is_none());
         assert!(parallel_tool_calls.is_none());
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_tool_result_with_picture_is_sent_as_content_parts() {
+        let message = picture_tool_result_message();
+        let openai_messages = tensorzero_to_openai_messages(
+            &message,
+            OpenAIMessagesConfig {
+                json_mode: None,
+                provider_type: PROVIDER_TYPE,
+                fetch_and_encode_input_files_before_inference: false,
+                content_type_overrides: None,
+                reasoning_field_name: ReasoningFieldName::ReasoningContent,
+            },
+        )
+        .await
+        .expect("a tool result with a picture should convert");
+        expect_that!(
+            serde_json::to_value(&openai_messages).expect("messages should serialize"),
+            matches_json_literal!([
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "before"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                        {"type": "text", "text": "after"}
+                    ]
+                }
+            ])
+        );
     }
 
     #[tokio::test]

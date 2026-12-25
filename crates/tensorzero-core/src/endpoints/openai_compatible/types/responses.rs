@@ -19,7 +19,8 @@ use crate::endpoints::inference::{InferenceCredentials, InferenceParams, Inferen
 use crate::endpoints::openai_compatible::types::chat_completions::{
     ExtraContentBlock, JsonSchemaInfo, OpenAICompatibleAssistantMessage, OpenAICompatibleMessage,
     OpenAICompatibleParams, OpenAICompatibleResponseFormat, OpenAICompatibleStreamOptions,
-    OpenAICompatibleSystemMessage, OpenAICompatibleUserMessage, process_chat_content,
+    OpenAICompatibleSystemMessage, OpenAICompatibleUserMessage, has_base64_pictures,
+    process_chat_content,
 };
 use crate::endpoints::openai_compatible::types::tool::{
     ChatCompletionToolChoiceOption, OpenAICompatibleFunctionCall, OpenAICompatibleFunctionTool,
@@ -505,8 +506,13 @@ fn parse_responses_function_call_output(
         })
     })?;
     let output = obj.get("output").cloned().unwrap_or(Value::Null);
+    let normalized = normalize_responses_content(output.clone());
     Ok(OpenAICompatibleMessage::Tool(OpenAICompatibleToolMessage {
-        content: Some(output),
+        content: Some(if has_base64_pictures(&normalized) {
+            normalized
+        } else {
+            output
+        }),
         tool_call_id: call_id.to_string(),
     }))
 }
@@ -812,9 +818,21 @@ pub fn responses_output_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ObjectStoreInfo;
     use crate::endpoints::inference::ChatInferenceResponse;
+    use crate::endpoints::openai_compatible::types::chat_completions::openai_messages_to_input;
+    use crate::http::TensorzeroHttpClient;
+    use crate::inference::types::resolved_input::LazyResolvedInputMessageContent;
+    use crate::inference::types::storage::StorageKind;
+    use crate::inference::types::{
+        FetchContext, File, InputMessageContent, InputMessageExt, StoredInputMessageContent,
+    };
+    use crate::tool::ToolResult;
     use googletest::prelude::*;
     use googletest_matchers::matches_json_literal;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     #[test]
     fn test_string_input_with_instructions() {
@@ -1053,6 +1071,108 @@ mod tests {
         };
         assert_eq!(tool_message.tool_call_id, "call_00");
         assert_eq!(tool_message.content, Some(json!("result text")));
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_picture_in_function_call_output_is_kept_as_a_file() {
+        let messages = responses_input_to_messages(
+            json!([
+                {"type": "function_call", "call_id": "call_00", "name": "imageView", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_00", "output": [
+                    {"type": "input_text", "text": "before"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+                    {"type": "input_text", "text": "after"}
+                ]},
+            ]),
+            None,
+        )
+        .expect("tool result input should parse");
+        let mut input = openai_messages_to_input(messages).expect("messages should convert");
+
+        let store = Arc::new(InMemory::new());
+        let object_store_info = Some(ObjectStoreInfo {
+            object_store: Some(store.clone()),
+            kind: StorageKind::Filesystem {
+                path: "unused".to_string(),
+            },
+        });
+        let client = TensorzeroHttpClient::new_testing().expect("client should build");
+        let lazy = input
+            .messages
+            .remove(1)
+            .into_lazy_resolved_input_message(&FetchContext {
+                client: &client,
+                object_store_info: &object_store_info,
+            })
+            .expect("the picture should resolve");
+        let LazyResolvedInputMessageContent::ToolResult(tool_result) = &lazy.content[0] else {
+            panic!("expected a tool result");
+        };
+        expect_that!(tool_result.result, eq("before\nafter"));
+        // The storage path has a content hash, so compare the parts without it.
+        let mut parts = serde_json::to_value(&tool_result.parts).expect("parts should serialize");
+        parts[1]
+            .as_object_mut()
+            .expect("a part should be an object")
+            .remove("storage_path");
+        expect_that!(
+            parts,
+            matches_json_literal!([
+                {"type": "text", "text": "before"},
+                {
+                    "type": "file",
+                    "file_type": "object_storage",
+                    "source_url": null,
+                    "mime_type": "image/png",
+                    "data": "aGVsbG8="
+                },
+                {"type": "text", "text": "after"}
+            ])
+        );
+
+        // The picture goes to the object store, and the database only gets a pointer to it.
+        let stored = lazy
+            .into_stored_input_message(&object_store_info)
+            .await
+            .expect("the tool result should be stored");
+        let StoredInputMessageContent::ToolResult(tool_result) = &stored.content[0] else {
+            panic!("expected a stored tool result");
+        };
+        let Some(File::ObjectStoragePointer(pointer)) = tool_result.files().next() else {
+            panic!("expected a pointer to the picture");
+        };
+        let saved = store
+            .get(&pointer.storage_path.path)
+            .await
+            .expect("the picture should be in the object store")
+            .bytes()
+            .await
+            .expect("the picture should be readable");
+        expect_that!(saved.as_ref(), eq(b"hello".as_slice()));
+    }
+
+    #[gtest]
+    fn test_text_only_function_call_output_array_is_unchanged() {
+        let output = json!([{"type": "input_text", "text": "hi"}]);
+        let messages = responses_input_to_messages(
+            json!([
+                {"type": "function_call", "call_id": "call_00", "name": "memoryUse", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_00", "output": output},
+            ]),
+            None,
+        )
+        .expect("tool result input should parse");
+        let input = openai_messages_to_input(messages).expect("messages should convert");
+        expect_that!(
+            input.messages[1].content[0],
+            eq(&InputMessageContent::ToolResult(ToolResult {
+                id: "call_00".to_string(),
+                name: "memoryUse".to_string(),
+                result: output.to_string(),
+                parts: vec![],
+            }))
+        );
     }
 
     #[gtest]

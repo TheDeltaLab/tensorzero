@@ -1066,7 +1066,8 @@ mod tests {
         ChatCompletionToolChoice, ChatCompletionToolType,
     };
     use crate::providers::openai::{
-        OpenAIRequestFunctionCall, OpenAIRequestToolCall, OpenAIToolRequestMessage, OpenAIToolType,
+        OpenAIRequestFunctionCall, OpenAIRequestToolCall, OpenAIToolContent,
+        OpenAIToolRequestMessage, OpenAIToolType,
     };
     use crate::providers::test_helpers::{WEATHER_PROVIDER_TOOL_CONFIG, WEATHER_TOOL};
     use tensorzero_inference_types::Usage;
@@ -1516,7 +1517,7 @@ mod tests {
     }
     fn tool_message<'a>(content: &'a str, tool_call_id: &'a str) -> OpenAIRequestMessage<'a> {
         OpenAIRequestMessage::Tool(OpenAIToolRequestMessage {
-            content,
+            content: OpenAIToolContent::Text(content),
             tool_call_id,
         })
     }

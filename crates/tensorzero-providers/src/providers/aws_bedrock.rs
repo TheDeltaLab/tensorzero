@@ -18,7 +18,7 @@ use super::aws_common::{
     parse_aws_region, resolve_request_credentials, send_aws_request, send_aws_request_with_api_key,
     sign_request, warn_if_credential_exfiltration_risk,
 };
-use super::helpers::{inject_extra_request_data, peek_first_chunk};
+use super::helpers::{inject_extra_request_data, peek_first_chunk, reject_tool_result_files};
 use tensorzero_error::{DisplayOrDebugGateway, Error, ErrorDetails};
 use tensorzero_http::TensorzeroHttpClient;
 use tensorzero_inference_types::BatchRequestRow;
@@ -749,16 +749,19 @@ async fn convert_content_block_to_bedrock(
                 },
             })))
         }
-        ContentBlock::ToolResult(tool_result) => Ok(Some(BedrockContentBlock::ToolResult(
-            types::ToolResultBlock {
-                tool_result: types::ToolResultData {
-                    tool_use_id: tool_result.id.clone(),
-                    content: vec![ToolResultContent::Text {
-                        text: tool_result.result.clone(),
-                    }],
+        ContentBlock::ToolResult(tool_result) => {
+            reject_tool_result_files(tool_result, PROVIDER_TYPE)?;
+            Ok(Some(BedrockContentBlock::ToolResult(
+                types::ToolResultBlock {
+                    tool_result: types::ToolResultData {
+                        tool_use_id: tool_result.id.clone(),
+                        content: vec![ToolResultContent::Text {
+                            text: tool_result.result.clone(),
+                        }],
+                    },
                 },
-            },
-        ))),
+            )))
+        }
         ContentBlock::File(file) => {
             let resolved_file = file.resolve().await?;
             let ObjectStorageFile { file, data } = &*resolved_file;

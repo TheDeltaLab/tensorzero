@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 //! Extension traits and implementations for tool wire types.
 //!
 //! The core wire types (`ToolCall`, `ToolResult`, `ToolCallWrapper`, `ToolChoice`)
@@ -7,7 +8,7 @@
 use crate::rate_limiting::{RateLimitedInputContent, get_estimated_tokens};
 
 // Re-export types from tensorzero-types
-pub use tensorzero_types::{ToolCall, ToolCallWrapper, ToolChoice, ToolResult};
+pub use tensorzero_types::{ToolCall, ToolCallWrapper, ToolChoice, ToolResult, ToolResultPart};
 
 /// Extension trait for `ToolCall` providing core-specific functionality.
 pub trait ToolCallExt {
@@ -36,7 +37,12 @@ pub trait ToolResultExt {
 
 impl ToolResultExt for ToolResult {
     fn estimated_input_token_usage(&self) -> u64 {
-        get_estimated_tokens(&self.name) + get_estimated_tokens(&self.result)
+        get_estimated_tokens(&self.name)
+            + get_estimated_tokens(&self.result)
+            + self
+                .files()
+                .map(RateLimitedInputContent::estimated_input_token_usage)
+                .sum::<u64>()
     }
 }
 

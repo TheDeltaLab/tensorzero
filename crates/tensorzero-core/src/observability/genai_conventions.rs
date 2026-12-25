@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 //! Serialization of TensorZero inference types into the OpenTelemetry GenAI
 //! semantic-conventions content-capture shape.
 //!
@@ -612,6 +613,7 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "get_weather".to_string(),
                 result: r#"{"temp":57}"#.to_string(),
+                parts: vec![],
             })],
         };
         expect_that!(
@@ -641,6 +643,7 @@ mod tests {
                     id: "call_1".to_string(),
                     name: "foo".to_string(),
                     result: "ok".to_string(),
+                    parts: vec![],
                 }),
             ],
         };

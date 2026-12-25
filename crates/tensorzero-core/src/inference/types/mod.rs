@@ -81,7 +81,8 @@ use crate::error::{Error, ErrorDetails, ErrorDetails::RateLimitMissingMaxTokens}
 use crate::function::FunctionConfigType;
 use crate::http::TensorzeroHttpClient;
 use crate::inference::types::resolved_input::{
-    LazyResolvedInput, LazyResolvedInputMessage, LazyResolvedInputMessageContent, write_file,
+    LazyResolvedInput, LazyResolvedInputMessage, LazyResolvedInputMessageContent,
+    write_object_storage_file,
 };
 use crate::inference::types::storage::{StorageKind, StorageKindExt};
 use crate::inference::types::stored_input::StoredFile;
@@ -308,6 +309,72 @@ fn get_storage_kind(context: &FetchContext<'_>) -> Result<StorageKind, Error> {
     Ok(object_store_info.kind.clone())
 }
 
+fn file_without_fetch_context() -> Error {
+    Error::new(ErrorDetails::InvalidRequest {
+        message: "Cannot resolve file input without a fetch context. Please provide a fetch context when creating the input.".to_string(),
+    })
+}
+
+/// Gives base64 file data its content-addressed `storage_path`, without writing it.
+fn object_storage_file(
+    base64_file: &Base64File,
+    context: &FetchContext<'_>,
+) -> Result<ObjectStorageFile, Error> {
+    let source_url = &base64_file.source_url;
+    let mime_type = &base64_file.mime_type;
+    let data = base64_file.data();
+
+    let storage_kind = get_storage_kind(context)?;
+    let base64_file_for_path = Base64File::new(
+        source_url.clone(),
+        Some(mime_type.clone()),
+        data.to_string(),
+        // We explicitly set detail to None when computing the storage path.
+        // This is intentional for content-addressing: the detail parameter controls
+        // how providers process the image (resolution/token cost), but shouldn't
+        // affect the file's hash or storage location. The same image file with
+        // different detail values should map to the same storage path for deduplication.
+        None,
+        // We also set filename to None when computing the storage path for the same reason.
+        // The filename is metadata that shouldn't affect the file's hash or storage location.
+        None,
+    )?;
+    let path = storage_kind.file_path(&base64_file_for_path)?;
+
+    Ok(ObjectStorageFile {
+        file: ObjectStoragePointer {
+            source_url: source_url.clone(),
+            mime_type: mime_type.clone(),
+            storage_path: path,
+            detail: base64_file.detail.clone(),
+            filename: base64_file.filename.clone(),
+        },
+        data: data.to_string(),
+    })
+}
+
+/// Gets the files of a tool result ready for a provider. Their data must already be here:
+/// unlike a file in a message, a file in a tool result is not fetched.
+fn resolve_tool_result_files(
+    mut tool_result: ToolResult,
+    context: &FetchContext<'_>,
+) -> Result<ToolResult, Error> {
+    for file in tool_result.files_mut() {
+        match file {
+            File::Base64(base64_file) => {
+                *file = File::ObjectStorage(object_storage_file(base64_file, context)?);
+            }
+            File::ObjectStorage(_) => {}
+            File::Url(_) | File::ObjectStoragePointer(_) | File::ObjectStorageError(_) => {
+                return Err(Error::new(ErrorDetails::InvalidRequest {
+                    message: "A file in a tool result must be sent as base64 data".to_string(),
+                }));
+            }
+        }
+    }
+    Ok(tool_result)
+}
+
 /// Extension trait for `InputMessageContent` that provides core-specific transformation methods.
 pub trait InputMessageContentExt {
     /// The `role` parameter is only used to handle legacy role-based templates (`{"type": "text", "value": ...}`).
@@ -346,7 +413,10 @@ impl InputMessageContentExt for InputMessageContent {
                 LazyResolvedInputMessageContent::ToolCall(tool_call.into_tool_call())
             }
             InputMessageContent::ToolResult(tool_result) => {
-                LazyResolvedInputMessageContent::ToolResult(tool_result)
+                LazyResolvedInputMessageContent::ToolResult(resolve_tool_result_files(
+                    tool_result,
+                    context,
+                )?)
             }
             InputMessageContent::File(file) => {
                 match &file {
@@ -413,40 +483,8 @@ impl InputMessageContentExt for InputMessageContent {
                     // The data is ready to use but not yet persisted to object storage.
                     // The write will happen later in `into_stored_input_message_content`.
                     File::Base64(base64_file) => {
-                        let source_url = &base64_file.source_url;
-                        let mime_type = &base64_file.mime_type;
-                        let data = base64_file.data();
-                        let detail = &base64_file.detail;
-                        let filename = &base64_file.filename;
-
-                        let storage_kind = get_storage_kind(context)?;
-                        let base64_file_for_path = Base64File::new(
-                            source_url.clone(),
-                            Some(mime_type.clone()),
-                            data.to_string(),
-                            // We explicitly set detail to None when computing the storage path.
-                            // This is intentional for content-addressing: the detail parameter controls
-                            // how providers process the image (resolution/token cost), but shouldn't
-                            // affect the file's hash or storage location. The same image file with
-                            // different detail values should map to the same storage path for deduplication.
-                            None,
-                            // We also set filename to None when computing the storage path for the same reason.
-                            // The filename is metadata that shouldn't affect the file's hash or storage location.
-                            None,
-                        )?;
-                        let path = storage_kind.file_path(&base64_file_for_path)?;
-
                         LazyResolvedInputMessageContent::File(Box::new(LazyFile::Base64(
-                            PendingObjectStoreFile(ObjectStorageFile {
-                                file: ObjectStoragePointer {
-                                    source_url: source_url.clone(),
-                                    mime_type: mime_type.clone(),
-                                    storage_path: path,
-                                    detail: detail.clone(),
-                                    filename: filename.clone(),
-                                },
-                                data: data.to_string(),
-                            }),
+                            PendingObjectStoreFile(object_storage_file(base64_file, context)?),
                         )))
                     }
                     // # File::ObjectStoragePointer
@@ -532,16 +570,18 @@ impl InputMessageContentExt for InputMessageContent {
                 StoredInputMessageContent::ToolCall(tool_call.into_tool_call())
             }
             InputMessageContent::ToolResult(tool_result) => {
-                StoredInputMessageContent::ToolResult(tool_result)
+                if tool_result
+                    .files()
+                    .any(|file| matches!(file, File::Url(_) | File::Base64(_)))
+                {
+                    return Err(file_without_fetch_context());
+                }
+                StoredInputMessageContent::ToolResult(tool_result.without_file_data())
             }
             InputMessageContent::File(file) => {
                 match file {
                     // If `file` is external, we cannot convert it directly to a StoredFile.
-                    File::Url(_) | File::Base64(_) => {
-                        return Err(Error::new(ErrorDetails::InvalidRequest {
-                            message: "Cannot resolve file input without a fetch context. Please provide a fetch context when creating the input.".to_string()
-                        }));
-                    }
+                    File::Url(_) | File::Base64(_) => return Err(file_without_fetch_context()),
                     // If `file` is present in our object storage, even if it's an error, we can represent it as a StoredFile.
                     File::ObjectStorage(ObjectStorageFile { file, .. })
                     | File::ObjectStoragePointer(file)
@@ -648,19 +688,7 @@ impl LazyResolvedInputMessageContent {
                     file_url: _,
                 } => {
                     let resolved_file = future.await?;
-                    let base64_file = Base64File::new(
-                        resolved_file.file.source_url.clone(),
-                        Some(resolved_file.file.mime_type.clone()),
-                        resolved_file.data.clone(),
-                        resolved_file.file.detail.clone(),
-                        resolved_file.file.filename.clone(),
-                    )?;
-                    write_file(
-                        object_store_info,
-                        base64_file,
-                        resolved_file.file.storage_path.clone(),
-                    )
-                    .await?;
+                    write_object_storage_file(object_store_info, &resolved_file).await?;
 
                     StoredInputMessageContent::File(Box::new(StoredFile(resolved_file.file)))
                 }
@@ -669,23 +697,19 @@ impl LazyResolvedInputMessageContent {
                 // We write the base64 data to object storage.
                 // The PendingObjectStoreFile wrapper type signals this write requirement.
                 LazyFile::Base64(pending) => {
-                    let base64_file = Base64File::new(
-                        pending.0.file.source_url.clone(),
-                        Some(pending.0.file.mime_type.clone()),
-                        pending.0.data.clone(),
-                        pending.0.file.detail.clone(),
-                        pending.0.file.filename.clone(),
-                    )?;
-                    write_file(
-                        object_store_info,
-                        base64_file,
-                        pending.0.file.storage_path.clone(),
-                    )
-                    .await?;
+                    write_object_storage_file(object_store_info, &pending.0).await?;
 
                     StoredInputMessageContent::File(Box::new(StoredFile(pending.0.file)))
                 }
             },
+            LazyResolvedInputMessageContent::ToolResult(tool_result) => {
+                for file in tool_result.files() {
+                    if let File::ObjectStorage(file) = file {
+                        write_object_storage_file(object_store_info, file).await?;
+                    }
+                }
+                StoredInputMessageContent::ToolResult(tool_result.without_file_data())
+            }
             // All other cases delegate to the "resolve" case, which is mostly just a type conversion.
             other => other.resolve().await?.into_stored_input_message_content(),
         })
@@ -809,9 +833,9 @@ impl ContentBlockExt for ContentBlock {
         match self {
             ContentBlock::Text(text) => Ok(StoredContentBlock::Text(text)),
             ContentBlock::ToolCall(tool_call) => Ok(StoredContentBlock::ToolCall(tool_call)),
-            ContentBlock::ToolResult(tool_result) => {
-                Ok(StoredContentBlock::ToolResult(tool_result))
-            }
+            ContentBlock::ToolResult(tool_result) => Ok(StoredContentBlock::ToolResult(
+                tool_result.without_file_data(),
+            )),
             ContentBlock::File(file) => {
                 let resolved_file = file.resolve().await?.clone().into_owned();
                 Ok(StoredContentBlock::File(Box::new(

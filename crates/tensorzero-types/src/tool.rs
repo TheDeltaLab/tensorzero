@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 //! Wire format types for tool calls and results.
 //!
 //! This module contains the types used in API requests and responses for tool interactions:
@@ -10,7 +11,10 @@ use pyo3::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tensorzero_derive::export_schema;
+use tensorzero_derive::{TensorZeroDeserialize, export_schema};
+
+use crate::content::Text;
+use crate::file::{File, ObjectStorageFile};
 
 /// In most cases, tool call arguments are a string.
 /// However, when looping back from an inference response, they will be an object.
@@ -162,8 +166,54 @@ impl From<ToolCallWrapper> for ToolCall {
 #[export_schema]
 pub struct ToolResult {
     pub name: String,
+    /// What the tool returned, as text. When `parts` is set, only its text parts.
     pub result: String,
     pub id: String,
+    /// Set when the tool returned pictures: everything it returned, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<ToolResultPart>>")]
+    pub parts: Vec<ToolResultPart>,
+}
+
+/// One part of a tool result that contains pictures.
+/// Once an inference has started, a `File` here holds its data (`File::ObjectStorage`);
+/// in the database it is a pointer (`File::ObjectStoragePointer`).
+#[derive(ts_rs::TS, Clone, Debug, JsonSchema, PartialEq, Serialize, TensorZeroDeserialize)]
+#[serde(tag = "type")]
+#[serde(rename_all = "snake_case")]
+#[ts(export, tag = "type", rename_all = "snake_case")]
+#[export_schema]
+pub enum ToolResultPart {
+    #[schemars(title = "ToolResultPartText")]
+    Text(Text),
+    #[schemars(title = "ToolResultPartFile")]
+    File(Box<File>),
+}
+
+impl ToolResult {
+    pub fn files(&self) -> impl Iterator<Item = &File> {
+        self.parts.iter().filter_map(|part| match part {
+            ToolResultPart::File(file) => Some(&**file),
+            ToolResultPart::Text(_) => None,
+        })
+    }
+
+    pub fn files_mut(&mut self) -> impl Iterator<Item = &mut File> {
+        self.parts.iter_mut().filter_map(|part| match part {
+            ToolResultPart::File(file) => Some(&mut **file),
+            ToolResultPart::Text(_) => None,
+        })
+    }
+
+    /// Drops the data of the files and keeps the pointers, for the database.
+    pub fn without_file_data(mut self) -> Self {
+        for file in self.files_mut() {
+            if let File::ObjectStorage(ObjectStorageFile { file: pointer, .. }) = file {
+                *file = File::ObjectStoragePointer(pointer.clone());
+            }
+        }
+        self
+    }
 }
 
 impl std::fmt::Display for ToolResult {

@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 import { z } from "zod";
 import type {
   FunctionConfig,
@@ -8,6 +9,7 @@ import type {
   StoredInput,
   StoragePath as BackendStoragePath,
   StorageKind as BackendStorageKind,
+  ToolResultPart,
 } from "~/types/tensorzero";
 
 /**
@@ -135,6 +137,8 @@ export const toolResultSchema = z
     name: z.string(),
     result: z.string(),
     id: z.string(),
+    // Set when the tool returned files
+    parts: z.array(z.custom<ToolResultPart>()).optional(),
   })
   .strict();
 export type ZodToolResult = z.infer<typeof toolResultSchema>;

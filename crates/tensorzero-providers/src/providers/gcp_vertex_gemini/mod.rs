@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use super::helpers::{
     inject_extra_request_data_and_send, inject_extra_request_data_and_send_eventsource,
+    reject_tool_result_files,
 };
 use tensorzero_error::{
     DisplayOrDebugGateway, Error, ErrorDetails, IMPOSSIBLE_ERROR_MESSAGE,
@@ -2285,6 +2286,7 @@ async fn convert_non_thought_content_block<'a>(
             ))
         }
         Cow::Borrowed(ContentBlock::ToolResult(tool_result)) => {
+            reject_tool_result_files(tool_result, PROVIDER_TYPE)?;
             let response = serde_json::json!({
                 "name": tool_result.name,
                 "content": tool_result.result
@@ -2300,6 +2302,7 @@ async fn convert_non_thought_content_block<'a>(
             ))
         }
         Cow::Owned(ContentBlock::ToolResult(tool_result)) => {
+            reject_tool_result_files(&tool_result, PROVIDER_TYPE)?;
             let response = serde_json::json!({
                 "name": tool_result.name,
                 "content": tool_result.result
@@ -2535,6 +2538,7 @@ pub async fn tensorzero_to_gcp_vertex_gemini_content<'a>(
                 });
             }
             Cow::Borrowed(ContentBlock::ToolResult(tool_result)) => {
+                reject_tool_result_files(tool_result, PROVIDER_TYPE)?;
                 let response = serde_json::json!({
                     "name": tool_result.name,
                     "content": tool_result.result
@@ -2552,6 +2556,7 @@ pub async fn tensorzero_to_gcp_vertex_gemini_content<'a>(
                 });
             }
             Cow::Owned(ContentBlock::ToolResult(tool_result)) => {
+                reject_tool_result_files(&tool_result, PROVIDER_TYPE)?;
                 let response = serde_json::json!({
                     "name": tool_result.name,
                     "content": tool_result.result
@@ -3374,6 +3379,7 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "get_temperature".to_string(),
                 result: r#"{"temperature": 25, "conditions": "sunny"}"#.to_string(),
+                parts: vec![],
             })],
         };
         let content = GCPVertexGeminiContent::from_request_message(&message, PROVIDER_TYPE)
@@ -4401,6 +4407,7 @@ mod tests {
             id: "call1".to_string(),
             name: "test_function".to_string(),
             result: r#"{"result": "success"}"#.to_string(),
+            parts: vec![],
         });
         let content_blocks = vec![tool_result];
         let gcp_content = tensorzero_to_gcp_vertex_gemini_content(

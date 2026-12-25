@@ -44,7 +44,8 @@ use uuid::Uuid;
 use crate::providers::chat_completions::prepare_chat_completion_tools;
 use crate::providers::helpers::{
     convert_stream_error, inject_extra_request_data_and_send,
-    inject_extra_request_data_and_send_eventsource, warn_cannot_forward_url_if_missing_mime_type,
+    inject_extra_request_data_and_send_eventsource, reject_tool_result_files,
+    warn_cannot_forward_url_if_missing_mime_type,
 };
 
 use super::chat_completions::{
@@ -728,6 +729,7 @@ async fn tensorzero_to_groq_user_messages(
                 }));
             }
             ContentBlock::ToolResult(tool_result) => {
+                reject_tool_result_files(tool_result, PROVIDER_TYPE)?;
                 messages.push(GroqRequestMessage::Tool(GroqToolRequestMessage {
                     content: &tool_result.result,
                     tool_call_id: &tool_result.id,
