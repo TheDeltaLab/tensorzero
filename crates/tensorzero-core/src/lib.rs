@@ -4,7 +4,6 @@
 #![expect(async_fn_in_trait)]
 #![recursion_limit = "256"]
 
-pub mod billing; // Settlement consume event construction and asynchronous delivery
 pub mod cache;
 pub mod cleanup; // scheduled tag-based payload cleanup for Postgres
 pub mod client; // Rust client for TensorZero
