@@ -190,7 +190,7 @@ export const TagFilterRow = memo(function TagFilterRow({
                 filter.key,
               );
               if (!result.success) {
-                setKeyError(result.error.errors[0]?.message ?? "Invalid input");
+                setKeyError(result.error.issues[0]?.message ?? "Invalid input");
               }
             }}
             error={keyError}
@@ -220,7 +220,7 @@ export const TagFilterRow = memo(function TagFilterRow({
               );
               if (!result.success) {
                 setValueError(
-                  result.error.errors[0]?.message ?? "Invalid input",
+                  result.error.issues[0]?.message ?? "Invalid input",
                 );
               }
             }}
@@ -295,7 +295,7 @@ export const FloatMetricFilterRow = memo(function FloatMetricFilterRow({
               const result =
                 InferenceFilterFieldValidation.floatValue.safeParse(inputValue);
               if (!result.success) {
-                setError(result.error.errors[0]?.message ?? "Invalid input");
+                setError(result.error.issues[0]?.message ?? "Invalid input");
               }
             }}
             error={error}

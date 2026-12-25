@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 import { z } from "zod";
 import type {
   FunctionConfig,
@@ -19,7 +20,7 @@ export const ZodJsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
     z.number(),
     z.boolean(),
     z.null(),
-    z.record(ZodJsonValueSchema),
+    z.record(z.string(), ZodJsonValueSchema),
     z.array(ZodJsonValueSchema),
   ]),
 );
@@ -38,7 +39,7 @@ export type ZodLegacyTextInput = z.infer<typeof legacyTextSchema>;
 export const templateSchema = z.object({
   type: z.literal("template"),
   name: z.string(),
-  arguments: z.record(ZodJsonValueSchema),
+  arguments: z.record(z.string(), ZodJsonValueSchema),
 });
 export type ZodTemplate = z.infer<typeof templateSchema>;
 
@@ -54,7 +55,7 @@ export type ZodDisplayTextInput = z.infer<typeof displayTextInputSchema>;
 export const displayTemplateSchema = z.object({
   type: z.literal("template"),
   name: z.string(),
-  arguments: z.record(ZodJsonValueSchema),
+  arguments: z.record(z.string(), ZodJsonValueSchema),
 });
 export type ZodDisplayTemplate = z.infer<typeof displayTemplateSchema>;
 

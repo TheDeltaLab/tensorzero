@@ -120,7 +120,7 @@ export const FeedbackRequestSchema = z.object({
   episode_id: z.string().nullable(),
   inference_id: z.string().nullable(),
   metric_name: z.string(),
-  tags: z.record(z.string()).optional(),
+  tags: z.record(z.string(), z.string()).optional(),
   value: ZodJsonValueSchema,
   internal: z.boolean().optional(),
 });
