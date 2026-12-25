@@ -86,6 +86,10 @@ use tensorzero_types::inference_params::JsonMode;
 
 pub use tensorzero_types::{ChatInferenceResponse, InferenceResponse, JsonInferenceResponse};
 
+fn default_request_metadata() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
 use crate::endpoints::namespace::{
     validate_model_namespace, validate_variant_namespace_at_inference,
 };
@@ -109,6 +113,9 @@ pub struct Params {
     pub namespace: Option<Namespace>,
     // the input for the inference
     pub input: Input,
+    /// Opaque business/request context forwarded to billing and observability.
+    #[serde(default = "default_request_metadata")]
+    pub request_metadata: Value,
     // default False
     pub stream: Option<bool>,
     // Inference-time overrides for variant types (use with caution)
@@ -403,6 +410,24 @@ pub async fn inference(
     params
         .tags
         .extend(std::mem::take(&mut params.extra_internal_tags));
+    let request_id = params
+        .tags
+        .get(SYNAPSE_REQUEST_ID_TAG)
+        .cloned()
+        .unwrap_or_else(|| inference_id.to_string());
+    if !params.request_metadata.is_object() {
+        params.request_metadata = Value::Object(Default::default());
+    }
+    if let Some(metadata) = params.request_metadata.as_object_mut() {
+        metadata
+            .entry("request_id")
+            .or_insert_with(|| Value::String(request_id));
+        if let Some(model_name) = &params.model_name {
+            metadata
+                .entry("model_name")
+                .or_insert_with(|| Value::String(model_name.clone()));
+        }
+    }
 
     // Retrieve or generate the episode ID
     let episode_id = params.episode_id.unwrap_or_else(Uuid::now_v7);

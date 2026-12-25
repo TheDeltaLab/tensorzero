@@ -37,6 +37,9 @@ pub struct ClientInferenceParams {
     pub namespace: Option<Namespace>,
     // the input for the inference
     pub input: Input,
+    /// Opaque business/request context forwarded to settlement billing.
+    #[serde(default)]
+    pub request_metadata: Value,
     // default False
     pub stream: Option<bool>,
     // Inference-time overrides for variant types (use with caution)
@@ -138,6 +141,7 @@ impl TryFrom<ClientInferenceParams> for Params {
             episode_id: this.episode_id,
             namespace: this.namespace,
             input: this.input,
+            request_metadata: this.request_metadata,
             stream: this.stream,
             params: this.params,
             variant_name: this.variant_name,
@@ -177,6 +181,7 @@ fn assert_params_match(client_params: ClientInferenceParams) {
         episode_id,
         namespace,
         input,
+        request_metadata,
         stream,
         params,
         variant_name,
@@ -206,6 +211,7 @@ fn assert_params_match(client_params: ClientInferenceParams) {
         episode_id,
         namespace,
         input,
+        request_metadata,
         stream,
         params,
         variant_name,

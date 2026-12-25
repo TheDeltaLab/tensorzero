@@ -48,6 +48,8 @@ use super::{OpenAICompatibleError, OpenAIStructuredJson};
 pub struct AnthropicMessagesParams {
     pub model: String,
     #[serde(default)]
+    pub request_metadata: Value,
+    #[serde(default)]
     pub messages: Vec<AnthropicIncomingMessage>,
     #[serde(default)]
     pub system: Option<AnthropicSystem>,
@@ -354,6 +356,7 @@ fn params_from_anthropic(
     });
     Ok(Params {
         model_name: Some(model),
+        request_metadata: params.request_metadata,
         input,
         stream: params.stream,
         params: InferenceParams {
@@ -851,6 +854,7 @@ mod tests {
     fn converts_text_and_tools() {
         let params = AnthropicMessagesParams {
             model: "claude-sonnet-4-5".to_string(),
+            request_metadata: Value::Object(Default::default()),
             messages: vec![AnthropicIncomingMessage {
                 role: "user".to_string(),
                 content: AnthropicContent::Text("hi".to_string()),
