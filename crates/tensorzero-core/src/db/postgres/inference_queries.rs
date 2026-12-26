@@ -1271,7 +1271,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for StoredChatInferenceDatabas
         let dispreferred_output: Option<Json<Vec<ContentBlockChatOutput>>> =
             row.try_get("dispreferred_output")?;
         let tags: Json<HashMap<String, String>> = row.try_get("tags")?;
-        let extra_body: Option<Json<UnfilteredInferenceExtraBody>> = row.try_get("extra_body")?;
+        // Older Realtime turns stored JSON null. A missing payload yields SQL NULL.
+        let extra_body: Option<Json<Option<UnfilteredInferenceExtraBody>>> =
+            row.try_get("extra_body")?;
         let inference_params: Option<Json<InferenceParams>> = row.try_get("inference_params")?;
         let processing_time_ms: Option<i32> = row.try_get("processing_time_ms")?;
         let ttft_ms: Option<i32> = row.try_get("ttft_ms")?;
@@ -1317,7 +1319,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for StoredChatInferenceDatabas
             inference_id: id,
             tool_params,
             tags: tags.0,
-            extra_body: extra_body.map(|v| v.0),
+            extra_body: extra_body.and_then(|v| v.0),
             inference_params: inference_params.map(|v| v.0),
             processing_time_ms: processing_time_ms.map(|v| v as u64),
             ttft_ms: ttft_ms.map(|v| v as u64),

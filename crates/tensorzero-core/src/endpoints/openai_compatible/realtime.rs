@@ -1078,7 +1078,7 @@ async fn write_realtime_turn(
         processing_time_ms: Some(latency.as_millis() as u32),
         ttft_ms: ttft.map(|ttft| ttft.as_millis() as u32),
         tags,
-        extra_body: None,
+        extra_body: Some(Default::default()),
         snapshot_hash: Some(config.hash.clone()),
         error: failed.then(|| "The upstream realtime session failed".to_string()),
     };
