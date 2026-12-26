@@ -10,6 +10,8 @@ See `NOTICE` for the overall attribution statement.
 
 ## Modified non-source-code files
 
+- `crates/Cargo.toml`, `crates/Cargo.lock` — Update the internal observability crate for the reserved code and employee attributes.
+
 - `docs/integrations/model-providers/gcp-vertex-ai-gemini.mdx`, `docs/gateway/configuration-reference.mdx`, `examples/guides/providers/gcp-vertex-ai-gemini/config/api-key.toml` — Document and demonstrate Vertex Gemini API key authentication for online inference.
 
 - `examples/guides/synapse-compat/config/tensorzero.toml` — Alias `qwen3.7-text-rerank` to DashScope rerank (`alibaba` provider), which honors forwarded `instruct` / `return_documents` (Delta-AI fork).
