@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 import { useNavigate } from "react-router";
 import { z } from "zod";
 import { toEpisodeUrl } from "~/utils/urls";
@@ -13,8 +14,9 @@ import { Input } from "~/components/ui/input";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 
+// Match the same UUID-shaped legacy IDs accepted by the inference row schemas.
 const formSchema = z.object({
-  episodeId: z.string().uuid("Please enter a valid UUID"),
+  episodeId: z.guid("Please enter a valid UUID"),
 });
 
 type FormValues = z.infer<typeof formSchema>;

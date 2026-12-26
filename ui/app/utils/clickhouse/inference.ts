@@ -1,3 +1,4 @@
+// Modified by Delta-AI under Apache 2.0
 import { z } from "zod";
 import {
   contentBlockChatOutputSchema,
@@ -15,13 +16,8 @@ import type {
   Tool,
 } from "~/types/tensorzero";
 
-// Note: This schema handles backward compatibility with old database records that don't have
-// the 'type' field. The transform ensures all parsed tools have type: "function".
-// We use 'as z.ZodType<Tool, z.ZodTypeDef, unknown>' instead of 'satisfies' because:
-// - Input type: accepts data with optional 'type' field (old format)
-// - Output type: guarantees 'type' field is present (new format)
-// This is safe because the transform always adds the 'type' field to the output.
-export const toolSchema = z
+// Older records omit the tool type. Normalize both legacy formats to function.
+export const toolSchema: z.ZodType<Tool> = z
   .object({
     type: z
       .union([z.literal("function"), z.literal("client_side_function")])
@@ -34,7 +30,7 @@ export const toolSchema = z
   .transform((data) => ({
     ...data,
     type: "function" as const,
-  })) as z.ZodType<Tool, z.ZodTypeDef, unknown>;
+  }));
 
 export const toolChoiceSchema = z.union([
   z.literal("none"),
@@ -77,11 +73,13 @@ export const inferenceExtraBodySchema = z.union([
 ]);
 export type InferenceExtraBody = z.infer<typeof inferenceExtraBodySchema>;
 
+// Zod 3 accepted the 8-4-4-4-12 shape without a version or variant constraint.
+// Preserve that contract for stored inference and episode IDs.
 export const chatInferenceRowSchema = z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   function_name: z.string(),
   variant_name: z.string(),
-  episode_id: z.string().uuid(),
+  episode_id: z.guid(),
   input: z.string(),
   output: z.string(),
   tool_params: z.string(),
@@ -95,10 +93,10 @@ export const chatInferenceRowSchema = z.object({
 export type ChatInferenceRow = z.infer<typeof chatInferenceRowSchema>;
 
 export const jsonInferenceRowSchema = z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   function_name: z.string(),
   variant_name: z.string(),
-  episode_id: z.string().uuid(),
+  episode_id: z.guid(),
   input: z.string(),
   output: z.string(),
   output_schema: z.string(),
