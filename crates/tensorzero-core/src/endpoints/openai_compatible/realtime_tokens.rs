@@ -297,7 +297,7 @@ pub async fn client_secrets_handler(
 
     // Validate the session exactly as `session.update` would, and use the merged
     // echo as the locked session: the browser only gets what this describes.
-    let mut session_state = RealtimeSessionState::new(&model_name);
+    let mut session_state = RealtimeSessionState::for_model(&model_name, &model_config);
     let outcome = session_state.handle_client_event(json!({
         "type": "session.update",
         "session": Value::Object(session),

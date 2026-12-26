@@ -155,8 +155,7 @@ pub enum RealtimeClientMessage {
 // Provider -> gateway
 // =============================================================================
 
-/// Token usage of a realtime turn, split by modality so that each can be
-/// priced on its own.
+/// Billable token counts and disjoint session durations, split by modality.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeUsage {
     pub input_text_tokens: u32,
@@ -166,6 +165,10 @@ pub struct RealtimeUsage {
     pub output_text_tokens: u32,
     pub output_audio_tokens: u32,
     pub reasoning_tokens: u32,
+    #[serde(default)]
+    pub audio_seconds: u32,
+    #[serde(default)]
+    pub audio_video_seconds: u32,
 }
 
 impl RealtimeUsage {
@@ -192,6 +195,8 @@ impl RealtimeUsage {
         self.output_text_tokens += other.output_text_tokens;
         self.output_audio_tokens += other.output_audio_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
+        self.audio_seconds += other.audio_seconds;
+        self.audio_video_seconds += other.audio_video_seconds;
     }
 
     /// Component-wise difference, clamped at zero.
@@ -216,6 +221,10 @@ impl RealtimeUsage {
                 .output_audio_tokens
                 .saturating_sub(other.output_audio_tokens),
             reasoning_tokens: self.reasoning_tokens.saturating_sub(other.reasoning_tokens),
+            audio_seconds: self.audio_seconds.saturating_sub(other.audio_seconds),
+            audio_video_seconds: self
+                .audio_video_seconds
+                .saturating_sub(other.audio_video_seconds),
         }
     }
 
@@ -377,6 +386,8 @@ mod tests {
             output_text_tokens: 4,
             output_audio_tokens: 50,
             reasoning_tokens: 7,
+            audio_seconds: 10,
+            audio_video_seconds: 5,
         };
         // Cached tokens are a detail of the input total, not added to it.
         expect_eq!(usage.input_tokens(), 33);
@@ -413,13 +424,18 @@ mod tests {
         let mut total = RealtimeUsage::default();
         total.add(RealtimeUsage {
             input_audio_tokens: 3,
+            audio_seconds: 3,
             ..Default::default()
         });
         total.add(RealtimeUsage {
             input_audio_tokens: 4,
+            audio_seconds: 2,
+            audio_video_seconds: 1,
             reasoning_tokens: 1,
             ..Default::default()
         });
+        expect_eq!(total.audio_seconds, 5);
+        expect_eq!(total.audio_video_seconds, 1);
         expect_eq!(total.input_tokens(), 7);
         expect_eq!(total.output_tokens(), 1);
     }

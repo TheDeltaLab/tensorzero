@@ -15,8 +15,9 @@
 //!    `interaction.status_update { status: "idle" }`. A function call surfaces as
 //!    `function_call` followed by `requires_action`; `function_result` resumes.
 //!
-//! `gemini-live-1` only produces audio on this transport, so a text-only session
-//! still runs upstream as audio and the gateway relays the output transcript.
+//! Duplex instead runs on a continuous 16 kHz input timeline. Keep sending
+//! silence during pauses and collect cumulative usage through completion.
+//! Both models produce audio, so text-only sessions relay the transcript.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -29,8 +30,8 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    GeminiSocket, MAX_RECONNECTS, SESSION_HELLO_TIMEOUT, SILENCE_CHUNK, TrailingSilence,
-    gemini_voice, sleep_while_open, thinking_level, upstream_error,
+    GEMINI_LIVE_DUPLEX_1, GeminiSocket, MAX_RECONNECTS, SESSION_HELLO_TIMEOUT, SILENCE_CHUNK,
+    TrailingSilence, gemini_voice, sleep_while_open, thinking_level, upstream_error,
 };
 use tensorzero_error::{DisplayOrDebugGateway, Error, ErrorDetails};
 use tensorzero_http::TensorzeroHttpClient;
@@ -79,10 +80,11 @@ struct SpeechConfig {
     language: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct AudioConfig {
     input_stream: String,
-    vad_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vad_mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     start_of_speech_sensitivity: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,7 +129,13 @@ fn build_create_request(
         ..
     } = config;
 
+    let duplex = model_name == GEMINI_LIVE_DUPLEX_1;
     let audio_config = match turn_detection {
+        // Duplex has no configurable turn detection, even for automatic VAD.
+        _ if duplex => AudioConfig {
+            input_stream: "audio/pcm;rate=16000".to_string(),
+            ..Default::default()
+        },
         RealtimeTurnDetection::ServerVad {
             threshold,
             prefix_padding_ms,
@@ -135,7 +143,7 @@ fn build_create_request(
             ..
         } => AudioConfig {
             input_stream: format!("audio/pcm;rate={rate}"),
-            vad_mode: "auto",
+            vad_mode: Some("auto"),
             start_of_speech_sensitivity: sensitivity(*threshold),
             end_of_speech_sensitivity: sensitivity(*threshold),
             prefix_padding_ms: *prefix_padding_ms,
@@ -143,11 +151,8 @@ fn build_create_request(
         },
         RealtimeTurnDetection::Manual => AudioConfig {
             input_stream: format!("audio/pcm;rate={rate}"),
-            vad_mode: "manual",
-            start_of_speech_sensitivity: None,
-            end_of_speech_sensitivity: None,
-            prefix_padding_ms: None,
-            silence_duration_ms: None,
+            vad_mode: Some("manual"),
+            ..Default::default()
         },
     };
 
@@ -157,7 +162,11 @@ fn build_create_request(
         system_instruction: instructions.clone(),
         tools: tools.clone(),
         generation_config: GenerationConfig {
-            thinking_level: thinking_level(reasoning_effort.as_deref()).map(str::to_string),
+            thinking_level: match thinking_level(reasoning_effort.as_deref()) {
+                Some("minimal") if duplex => Some("low"),
+                level => level,
+            }
+            .map(str::to_string),
             speech_config: (voice.is_some() || speech_language.is_some()).then(|| {
                 vec![SpeechConfig {
                     // Without an OpenAI voice name the provider default applies.
@@ -383,6 +392,7 @@ enum TranscriptSource {
 /// usage is reported cumulatively.
 #[derive(Debug, Default)]
 struct InteractionTranslator {
+    duplex: bool,
     /// `transcript_id` → whose speech it transcribes (deltas carry no source).
     transcripts: HashMap<String, TranscriptSource>,
     /// Whether the current turn already produced output.
@@ -415,6 +425,12 @@ impl InteractionTranslator {
                     self.start_output(out);
                     out.push(RealtimeProviderEvent::AudioDelta(bytes));
                 }
+                Flow::Continue
+            }
+            "output.audio.stop" if self.duplex && self.output_started => {
+                // Duplex has no idle turn boundary. User speech can still be open.
+                self.output_started = false;
+                out.push(RealtimeProviderEvent::TurnComplete);
                 Flow::Continue
             }
             "output.transcript.start" => {
@@ -453,8 +469,8 @@ impl InteractionTranslator {
             "output.transcript.stop" => {
                 if self
                     .transcripts
-                    .get(event["transcript_id"].as_str().unwrap_or(""))
-                    == Some(&TranscriptSource::User)
+                    .remove(event["transcript_id"].as_str().unwrap_or(""))
+                    == Some(TranscriptSource::User)
                 {
                     out.push(RealtimeProviderEvent::SpeechStopped);
                 }
@@ -504,13 +520,12 @@ impl InteractionTranslator {
     }
 
     fn status_update(&mut self, event: &Value, out: &mut Vec<RealtimeProviderEvent>) -> Flow {
-        let usage = &event["usage"];
+        // Duplex sends cumulative duration and thinking usage independently of turns.
+        if self.duplex || event["status"] == "in_progress" {
+            self.push_usage_delta(&event["usage"], out);
+        }
         match event["status"].as_str() {
-            // `in_progress` without usage opens a turn; with usage it closes one.
-            Some("in_progress") => {
-                self.push_usage_delta(usage, out);
-                Flow::Continue
-            }
+            Some("in_progress") => Flow::Continue,
             Some("idle") => {
                 self.turn_done();
                 out.push(RealtimeProviderEvent::TurnComplete);
@@ -578,7 +593,14 @@ fn usage_from_snapshot(usage: &Value) -> Option<RealtimeUsage> {
     if !usage.is_object() {
         return None;
     }
-    let mut result = RealtimeUsage::default();
+    // Google bills disjoint whole seconds, also encoded as JSON floats.
+    let mut result = RealtimeUsage {
+        audio_seconds: usage["total_audio_seconds"].as_f64().unwrap_or_default() as u32,
+        audio_video_seconds: usage["total_audio_video_seconds"]
+            .as_f64()
+            .unwrap_or_default() as u32,
+        ..Default::default()
+    };
     for entry in usage["input_tokens_by_modality"]
         .as_array()
         .into_iter()
@@ -640,6 +662,30 @@ enum Disconnect {
     GoAway,
 }
 
+/// Convert the OpenAI 24 kHz PCM16 stream to 16 kHz. Each output covers
+/// 1.5 input samples. Carry incomplete triples across WebSocket frames.
+#[derive(Default)]
+struct DuplexAudio {
+    pending: Vec<u8>,
+}
+
+impl DuplexAudio {
+    fn downsample(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(bytes);
+        let mut pcm = Vec::with_capacity(self.pending.len() / 6 * 4);
+        let mut triples = self.pending.chunks_exact(6);
+        for triple in &mut triples {
+            let sample = |i: usize| i32::from(i16::from_le_bytes([triple[i], triple[i + 1]]));
+            let (a, b, c) = (sample(0), sample(2), sample(4));
+            pcm.extend_from_slice(&(((2 * a + b) / 3) as i16).to_le_bytes());
+            pcm.extend_from_slice(&(((b + 2 * c) / 3) as i16).to_le_bytes());
+        }
+        self.pending
+            .drain(..self.pending.len() - triples.remainder().len());
+        pcm
+    }
+}
+
 struct Driver {
     ws_url: String,
     api_key: String,
@@ -650,6 +696,7 @@ struct Driver {
     events: mpsc::Sender<Result<RealtimeProviderEvent, Error>>,
     translator: InteractionTranslator,
     silence: TrailingSilence,
+    duplex_audio: Option<DuplexAudio>,
     /// Whether a manual-VAD `activity_start` still awaits its `activity_end`.
     activity_open: bool,
 }
@@ -672,7 +719,8 @@ pub(crate) async fn connect(
         turn_detection,
         ..
     } = config;
-    let manual_vad = matches!(turn_detection, RealtimeTurnDetection::Manual);
+    let duplex = model_name == GEMINI_LIVE_DUPLEX_1;
+    let manual_vad = !duplex && matches!(turn_detection, RealtimeTurnDetection::Manual);
 
     let body = build_create_request(config, model_name);
     let raw_request = serde_json::to_string(&body).map_err(|e| {
@@ -697,8 +745,12 @@ pub(crate) async fn connect(
         manual_vad,
         receiver,
         events,
-        translator: InteractionTranslator::default(),
-        silence: TrailingSilence::new(*rate),
+        translator: InteractionTranslator {
+            duplex,
+            ..Default::default()
+        },
+        silence: TrailingSilence::new(if duplex { 16_000 } else { *rate }),
+        duplex_audio: duplex.then(DuplexAudio::default),
         activity_open: false,
     };
     // Deliberately untracked: the driver is bounded by the client connection.
@@ -711,8 +763,8 @@ pub(crate) async fn connect(
         to_provider,
         events: Box::pin(ReceiverStream::new(event_receiver)),
         raw_request,
-        // `interaction.update` reconfigures instructions and tools mid-session.
-        supports_session_update: true,
+        // Duplex fixes the system instruction at creation.
+        supports_session_update: !duplex,
     })
 }
 
@@ -786,33 +838,49 @@ impl Driver {
         socket: &mut GeminiSocket,
         pad_tick: &mut tokio::time::Interval,
     ) -> Disconnect {
+        let mut finishing = false;
         loop {
             tokio::select! {
                 message = self.receiver.recv() => {
-                    let Some(message) = message else {
+                    let Some(mut message) = message else {
+                        if finishing {
+                            return Disconnect::Finished;
+                        }
                         // The gateway dropped its handle: end the interaction cleanly.
                         let _ = socket
                             .send_json(&json!({ "event_type": "interaction.complete" }))
                             .await;
                         return Disconnect::Finished;
                     };
-                    if matches!(message, RealtimeClientMessage::AudioDelta(_)) && !self.manual_vad {
-                        self.silence.on_audio();
+                    if let RealtimeClientMessage::AudioDelta(bytes) = &mut message {
+                        if let Some(duplex) = &mut self.duplex_audio {
+                            *bytes = duplex.downsample(bytes);
+                            if bytes.is_empty() {
+                                continue;
+                            }
+                            // Allow for jitter between the client's 100 ms frames.
+                            pad_tick.reset_after(Duration::from_millis(200));
+                        } else if !self.manual_vad {
+                            self.silence.on_audio();
+                        }
                     }
-                    let finishing = matches!(message, RealtimeClientMessage::Finish);
+                    finishing = matches!(message, RealtimeClientMessage::Finish);
                     let events = build_client_events(&message, self.manual_vad, &mut self.activity_open);
                     for event in &events {
                         if socket.send_json(event).await.is_err() {
                             return Disconnect::Lost;
                         }
                     }
-                    if finishing {
+                    // Wait for the terminal usage snapshot on Duplex. The gateway
+                    // bounds this wait by dropping its sender on timeout.
+                    if finishing && !self.translator.duplex {
                         return Disconnect::Finished;
                     }
                 }
                 frame = socket.recv_json() => {
                     let event = match frame {
                         Ok(Some(event)) => event,
+                        Ok(None) | Err(_) if finishing => return Disconnect::Finished,
                         Ok(None) => {
                             tracing::debug!(
                                 "Gemini Live: socket closed by upstream{:?}",
@@ -838,14 +906,13 @@ impl Driver {
                         Flow::End => return Disconnect::Ended,
                     }
                 }
-                _ = pad_tick.tick() => {
-                    if self.manual_vad {
-                        continue;
-                    }
-                    let Some(chunk) = self
-                        .silence
-                        .next_chunk(self.translator.model_responding())
-                    else {
+                _ = pad_tick.tick(), if !self.manual_vad && !finishing => {
+                    // Keep the Duplex timeline running even while the model speaks.
+                    let chunk = if self.translator.duplex {
+                        vec![0; self.silence.chunk_len()]
+                    } else if let Some(chunk) = self.silence.next_chunk(self.translator.model_responding()) {
+                        chunk
+                    } else {
                         continue;
                     };
                     if socket
@@ -927,7 +994,10 @@ mod tests {
             },
             "gemini-live-1",
         );
-        expect_eq!(manual.generation_config.audio_config.vad_mode, "manual");
+        expect_eq!(
+            manual.generation_config.audio_config.vad_mode,
+            Some("manual")
+        );
         assert!(manual.generation_config.speech_config.is_none());
 
         let twitchy = build_create_request(
@@ -944,7 +1014,7 @@ mod tests {
             "gemini-live-1",
         );
         let audio = twitchy.generation_config.audio_config;
-        expect_eq!(audio.vad_mode, "auto");
+        expect_eq!(audio.vad_mode, Some("auto"));
         expect_eq!(audio.start_of_speech_sensitivity, Some("high"));
         expect_eq!(audio.end_of_speech_sensitivity, Some("high"));
         expect_eq!(audio.prefix_padding_ms, Some(300));
