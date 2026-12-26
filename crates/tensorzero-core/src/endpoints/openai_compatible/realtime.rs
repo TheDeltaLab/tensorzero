@@ -208,6 +208,7 @@ pub async fn realtime_handler(
     }
     tracing::Span::current().record("model_name", model_name.as_str());
 
+    let session_state = RealtimeSessionState::for_model(&model_name, &model);
     let ctx = RealtimeContext {
         config: state.config.clone(),
         http_client: state.http_client.clone(),
@@ -235,7 +236,7 @@ pub async fn realtime_handler(
         .protocols(protocols)
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(|socket| run_session(socket, ctx))
+        .on_upgrade(|socket| run_session(socket, ctx, session_state))
 }
 
 /// The `model` query parameter, with the same prefixes chat completions accept.
@@ -357,19 +358,22 @@ struct LiveSession {
     backlog: VecDeque<RealtimeClientMessage>,
 }
 
-async fn run_session(socket: WebSocket, ctx: RealtimeContext) {
+async fn run_session(socket: WebSocket, ctx: RealtimeContext, state: RealtimeSessionState) {
     let span = tracing::info_span!(
         "realtime_session",
         model_name = %ctx.model_name,
         episode_id = %ctx.episode_id,
         session_id = tracing::field::Empty,
     );
-    run_session_inner(socket, ctx).instrument(span).await;
+    run_session_inner(socket, ctx, state).instrument(span).await;
 }
 
-async fn run_session_inner(socket: WebSocket, ctx: RealtimeContext) {
+async fn run_session_inner(
+    socket: WebSocket,
+    ctx: RealtimeContext,
+    mut state: RealtimeSessionState,
+) {
     let (sink, mut stream) = socket.split();
-    let mut state = RealtimeSessionState::new(&ctx.model_name);
     if let Some(auth) = &ctx.ephemeral_auth {
         state.apply_locked_session(&auth.session);
     }
@@ -439,7 +443,9 @@ async fn run_session_inner(socket: WebSocket, ctx: RealtimeContext) {
         "model_name" => model_name.to_string(),
     )
     .decrement(1.0);
-    // Dropping the session closes the provider connection.
+    if session.state.is_duplex() {
+        session.finish_duplex().await;
+    }
 }
 
 /// The in-flight upstream connection; pending forever while there is none, so
@@ -743,6 +749,29 @@ impl LiveSession {
             "model_name" => self.ctx.model_name.to_string(),
         )
         .increment(1);
+    }
+
+    /// Duplex has no per-turn idle boundary. Ask for the final cumulative usage
+    /// before dropping the provider, including for short calls with no updates.
+    async fn finish_duplex(&mut self) {
+        let (Some(upstream), Some(events)) = (&self.upstream, &mut self.upstream_events) else {
+            return;
+        };
+        if upstream.sender.send(RealtimeClientMessage::Finish).is_ok() {
+            let drain = async {
+                while let Some(Ok(event)) = events.next().await {
+                    if let RealtimeProviderEvent::Usage(_) = event {
+                        self.state.handle_provider_event(event);
+                    }
+                }
+            };
+            if tokio::time::timeout(CLOSE_TIMEOUT, drain).await.is_err() {
+                tracing::warn!("Timed out waiting for final Duplex usage");
+            }
+        }
+        if let Some(record) = self.state.finish_duplex() {
+            self.record_turn(record).await;
+        }
     }
 
     /// Persists a finished response and bumps the inference counters.

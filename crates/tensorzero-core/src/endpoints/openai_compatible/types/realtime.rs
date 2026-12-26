@@ -13,6 +13,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::model::ModelConfig;
+use crate::providers::google_ai_studio_gemini::realtime::GEMINI_LIVE_DUPLEX_1;
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use tensorzero_inference_types::realtime::{
@@ -212,6 +214,9 @@ pub struct RealtimeSessionState {
     /// The user's input for the turn in progress, for persistence.
     turn_input: String,
     total_usage: RealtimeUsage,
+    /// Duplex usage can arrive between responses, including after the last one.
+    pending_usage: RealtimeUsage,
+    duplex: bool,
     /// A cancelled response whose upstream turn has not reported its final usage yet.
     settling: Option<RealtimeTurnRecord>,
     /// Audio, text or tool results were handed upstream and its turn has not ended.
@@ -559,7 +564,26 @@ fn flatten_tool(tool: &Value) -> Option<Value> {
 }
 
 impl RealtimeSessionState {
+    pub fn for_model(model_name: &str, model: &ModelConfig) -> Self {
+        // Use the configured upstream ID even when the client requests an alias.
+        let provider = model
+            .routing
+            .iter()
+            .filter_map(|name| model.providers.get(name))
+            .find(|provider| provider.config.supports_realtime());
+        let duplex = provider.and_then(|p| p.config.model_name()) == Some(GEMINI_LIVE_DUPLEX_1);
+        Self::with_duplex(model_name, duplex)
+    }
+
     pub fn new(model_name: &str) -> Self {
+        Self::with_duplex(model_name, model_name == GEMINI_LIVE_DUPLEX_1)
+    }
+
+    pub fn is_duplex(&self) -> bool {
+        self.duplex
+    }
+
+    fn with_duplex(model_name: &str, duplex: bool) -> Self {
         let session_id = new_id("sess");
         let mut session_json = Map::new();
         session_json.insert("id".to_string(), json!(session_id));
@@ -591,6 +615,11 @@ impl RealtimeSessionState {
                 },
             }),
         );
+        if duplex {
+            session_json["audio"]["input"]["turn_detection"] = json!({
+                "type": "server_vad", "create_response": true, "interrupt_response": false
+            });
+        }
         session_json.insert("instructions".to_string(), json!(""));
         session_json.insert("tools".to_string(), json!([]));
         session_json.insert("tool_choice".to_string(), json!("auto"));
@@ -621,6 +650,8 @@ impl RealtimeSessionState {
             last_item_id: None,
             turn_input: String::new(),
             total_usage: RealtimeUsage::default(),
+            pending_usage: RealtimeUsage::default(),
+            duplex,
             settling: None,
             upstream_turn_pending: false,
             turn_cancelled: false,
@@ -829,8 +860,13 @@ impl RealtimeSessionState {
             }
             "response.create" => {
                 self.response_create(&event["response"], outcome);
-                Ok(true)
+                // An empty or rejected inline input must not open a billed stream.
+                Ok(!self.duplex || !outcome.to_provider.is_empty())
             }
+            "response.cancel" if self.duplex => Err(ClientError::new(
+                "unsupported_event",
+                "Duplex handles interruptions directly from the audio stream",
+            )),
             "response.cancel" => {
                 self.response_cancel(outcome);
                 Ok(true)
@@ -911,6 +947,13 @@ impl RealtimeSessionState {
         drop_stale_counterparts(&mut merged, &session);
         merge_session(&mut merged, &session);
         let config = parse_session(&merged)?;
+        if self.duplex && matches!(config.turn_detection, RealtimeTurnDetection::Manual) {
+            return Err(ClientError::new(
+                "unsupported_turn_detection",
+                "Duplex requires automatic turn detection",
+            )
+            .with_param("session.audio.input.turn_detection"));
+        }
 
         if !self.connected {
             self.config = config;
@@ -1061,7 +1104,10 @@ impl RealtimeSessionState {
     /// Closes a committed item the model is about to answer (manual VAD without a
     /// transcript-stop signal, or a turn that ends without output).
     fn close_open_user_item(&mut self, events: &mut Vec<Value>) {
-        if let Some(user_item) = self.user_item.take()
+        // An overlapping reply must not discard the user's unfinished speech.
+        if let Some(user_item) = self
+            .user_item
+            .take_if(|item| item.committed || !self.duplex)
             && user_item.committed
         {
             self.close_user_item(user_item, events);
@@ -1103,7 +1149,7 @@ impl RealtimeSessionState {
                 let mut audio = Vec::new();
                 for part in &content {
                     match part["type"].as_str().unwrap_or("input_text") {
-                        "input_text" | "text" => {
+                        "input_text" | "text" if !self.duplex => {
                             let text = part["text"].as_str().unwrap_or_default();
                             texts.push(text.to_string());
                             echoed.push(json!({"type": "input_text", "text": text}));
@@ -1117,6 +1163,13 @@ impl RealtimeSessionState {
                                 )
                                 .with_param("item.content.image_url"));
                             };
+                            if self.duplex && mime_type != "image/jpeg" {
+                                return Err(ClientError::new(
+                                    "unsupported_content_part",
+                                    "Duplex video frames must be JPEG",
+                                )
+                                .with_param("item.content.image_url"));
+                            }
                             media.push(RealtimeMedia { mime_type, data });
                             echoed.push(json!({"type": "input_image", "image_url": image_url}));
                         }
@@ -1174,7 +1227,7 @@ impl RealtimeSessionState {
                     for media in media {
                         self.pending_media.push_back(PendingMedia { media });
                     }
-                    if self.frame_mode {
+                    if self.duplex || self.frame_mode {
                         self.flush_frames(&mut outcome.to_provider);
                     }
                 }
@@ -1246,16 +1299,16 @@ impl RealtimeSessionState {
     fn flush_frames(&mut self, to_provider: &mut Vec<RealtimeClientMessage>) {
         while let Some(pending) = self.pending_media.pop_front() {
             let now = Instant::now();
+            // Only turn-based sessions replay a picture on `response.create`.
+            if !self.duplex {
+                self.last_frame = Some(pending.media.clone());
+            }
             if let Some(last) = self.last_frame_at
                 && now.duration_since(last) < MIN_FRAME_INTERVAL
             {
-                // Throttled frames are dropped, not queued, but the latest one is
-                // still what a following `response.create` should look at.
-                self.last_frame = Some(pending.media);
                 continue;
             }
             self.last_frame_at = Some(now);
-            self.last_frame = Some(pending.media.clone());
             to_provider.push(RealtimeClientMessage::ImageFrame {
                 mime_type: pending.media.mime_type,
                 data: pending.media.data,
@@ -1272,6 +1325,11 @@ impl RealtimeSessionState {
                     outcome.events.push(client_error_event(None, error));
                 }
             }
+        }
+        // Duplex consumes frames continuously and starts its own responses.
+        if self.duplex {
+            self.flush_tool_results(outcome);
+            return;
         }
         // A response is already running (typically VAD or a commit started it): the
         // client's request is satisfied by that one.
@@ -1368,7 +1426,7 @@ impl RealtimeSessionState {
             tool_calls: Vec::new(),
             started_at: Instant::now(),
             ttft: None,
-            usage: RealtimeUsage::default(),
+            usage: std::mem::take(&mut self.pending_usage),
             metadata,
         };
         events.push(server_event(
@@ -1681,6 +1739,8 @@ impl RealtimeSessionState {
                     response.usage.add(usage);
                 } else if let Some(record) = self.settling.as_mut() {
                     record.usage.add(usage);
+                } else if self.duplex {
+                    self.pending_usage.add(usage);
                 }
             }
             RealtimeProviderEvent::Error(error) => {
@@ -1703,6 +1763,16 @@ impl RealtimeSessionState {
             }
         }
         outcome
+    }
+
+    /// Flush an unfinished response or billable silence at disconnect. There
+    /// is no client left to receive response events.
+    pub fn finish_duplex(&mut self) -> Option<RealtimeTurnRecord> {
+        if !self.pending_usage.is_zero() {
+            self.start_response(Value::Null, &mut Vec::new());
+        }
+        self.handle_provider_event(RealtimeProviderEvent::TurnComplete)
+            .finished
     }
 
     fn on_speech_started(&mut self, events: &mut Vec<Value>) {
@@ -2714,6 +2784,76 @@ mod tests {
         let outcome = state.handle_provider_event(RealtimeProviderEvent::OutputStarted);
         expect_types(&outcome.events, &["response.created"]);
         expect_ne!(outcome.events[0]["response"]["id"], first_id);
+    }
+
+    #[gtest]
+    fn duplex_streams_jpeg_immediately_and_rejects_manual_vad_and_text() {
+        let mut state = RealtimeSessionState::new(GEMINI_LIVE_DUPLEX_1);
+        let manual = client(&mut state, session_update(json!({"turn_detection": null})));
+        expect_types(&manual.events, &["error"]);
+        expect_that!(manual.connect, eq(false));
+        let item = |part| json!({"type": "conversation.item.create", "item": {"content": [part]}});
+        let text = client(
+            &mut state,
+            item(json!({"type": "input_text", "text": "hi"})),
+        );
+        expect_types(&text.events, &["error"]);
+        let inline = client(
+            &mut state,
+            json!({
+                "type": "response.create", "response": {"input": [{"content": [{"type": "input_text","text":"hi"}]}]}
+            }),
+        );
+        expect_types(&inline.events, &["error"]);
+        expect_that!(inline.connect, eq(false));
+        let frame = client(
+            &mut state,
+            item(json!({
+                "type": "input_image", "image_url": "data:image/jpeg;base64,AQID"
+            })),
+        );
+        expect_eq!(
+            frame.to_provider,
+            vec![RealtimeClientMessage::ImageFrame {
+                mime_type: "image/jpeg".to_string(),
+                data: vec![1, 2, 3],
+            }]
+        );
+        let response = client(&mut state, json!({"type": "response.create"}));
+        expect_that!(response.to_provider, is_empty());
+        expect_that!(response.events, is_empty());
+    }
+
+    #[gtest]
+    fn duplex_keeps_overlapping_speech_and_accounts_for_silence_after_output() {
+        let mut state = RealtimeSessionState::new(GEMINI_LIVE_DUPLEX_1);
+        let usage = |audio_seconds| {
+            RealtimeProviderEvent::Usage(RealtimeUsage {
+                audio_seconds,
+                ..Default::default()
+            })
+        };
+        state.handle_provider_event(usage(3));
+        state.handle_provider_event(RealtimeProviderEvent::SpeechStarted);
+        state.handle_provider_event(RealtimeProviderEvent::InputTranscriptionDelta("one".into()));
+        state.handle_provider_event(RealtimeProviderEvent::OutputStarted);
+        state.handle_provider_event(RealtimeProviderEvent::InputTranscriptionDelta(
+            " two".into(),
+        ));
+        state.handle_provider_event(RealtimeProviderEvent::SpeechStopped);
+        let record = state
+            .handle_provider_event(RealtimeProviderEvent::TurnComplete)
+            .finished
+            .expect("overlapping response");
+        expect_eq!(record.input_summary, "one two");
+        expect_eq!(record.usage.audio_seconds, 3);
+        state.handle_provider_event(usage(2));
+        let tail = state
+            .finish_duplex()
+            .expect("billable silence at disconnect");
+        expect_eq!(tail.usage.audio_seconds, 2);
+        expect_eq!(state.total_usage().audio_seconds, 5);
+        expect_that!(state.finish_duplex(), none());
     }
 
     #[gtest]

@@ -54,6 +54,8 @@ pub enum GeminiRealtimeTransport {
     BidiGenerateContent,
 }
 
+pub const GEMINI_LIVE_DUPLEX_1: &str = "gemini-live-duplex-1";
+
 const LIVE_INTERACTIONS_HTTP_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const LIVE_INTERACTIONS_WS_URL: &str =
     "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
@@ -483,7 +485,7 @@ mod mock_tests {
     use super::*;
     use tensorzero_inference_types::realtime::{
         RealtimeClientMessage, RealtimeProviderEvent, RealtimeProviderRequest,
-        RealtimeSessionConfig,
+        RealtimeSessionConfig, RealtimeUsage,
     };
     use uuid::Uuid;
 
@@ -765,6 +767,120 @@ mod mock_tests {
         expect_that!(
             error.to_string(),
             contains_substring("Gemini Live rejected the setup frame: bad setup")
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn duplex_streams_during_output_and_drains_final_usage() {
+        let (http_base, _http) = spawn_http_stub().await;
+        let (ws_url, _server) = spawn_ws_server(|mut ws, _| async move {
+            let _ = ws.next().await;
+            for event in ["interaction.connected", "output.audio.start"] {
+                ws.send(ServerMessage::text(
+                    json!({"event_type": event}).to_string(),
+                ))
+                .await
+                .expect("acknowledge duplex connection");
+            }
+            let mut heard_audio = false;
+            while let Some(Ok(frame)) = ws.next().await {
+                let event: Value = serde_json::from_slice(&frame.into_data()).expect("client JSON");
+                if event["event_type"] == "interaction.complete" {
+                    ws.send(ServerMessage::text(
+                        json!({
+                            "event_type": "interaction.completed",
+                            "usage": {"total_audio_seconds": 12, "total_audio_video_seconds": 5}
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .expect("final snapshot");
+                    break;
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(event["data"].as_str().expect("audio append"))
+                    .expect("PCM");
+                if bytes == [1, 0, 3, 0] {
+                    heard_audio = true;
+                } else if heard_audio && bytes == vec![0; 3200] {
+                    let update = json!({
+                        "event_type": "interaction.status_update",
+                        "status": "in_progress",
+                        "usage": {"total_audio_seconds": 11.0, "total_audio_video_seconds": 4}
+                    });
+                    ws.send(ServerMessage::text(update.to_string()))
+                        .await
+                        .expect("periodic snapshot");
+                    heard_audio = false;
+                }
+            }
+        })
+        .await;
+        let config = RealtimeSessionConfig {
+            reasoning_effort: Some("minimal".into()),
+            ..session_config()
+        };
+        let request = RealtimeProviderRequest {
+            config: &config,
+            model_name: GEMINI_LIVE_DUPLEX_1,
+            provider_name: PROVIDER_TYPE,
+            model_inference_id: Uuid::now_v7(),
+        };
+        let http = TensorzeroHttpClient::new_testing().expect("http client");
+        let mut session =
+            live_interactions::connect(request, &http, &http_base, &ws_url, "test-key")
+                .await
+                .expect("Duplex connection");
+        let body: Value = serde_json::from_str(&session.raw_request).expect("create body");
+        expect_eq!(body["model"], GEMINI_LIVE_DUPLEX_1);
+        expect_eq!(body["generation_config"]["thinking_level"], "low");
+        expect_eq!(
+            body["generation_config"]["audio_config"],
+            json!({"input_stream": "audio/pcm;rate=16000"})
+        );
+        expect_that!(session.supports_session_update, eq(false));
+        for expected in [
+            RealtimeProviderEvent::Ready,
+            RealtimeProviderEvent::OutputStarted,
+        ] {
+            expect_eq!(
+                next_event(&mut session.events).await.expect("startup"),
+                expected
+            );
+        }
+        // One group of three samples split across client frames.
+        for bytes in [vec![0, 0], vec![3, 0, 3, 0]] {
+            session
+                .to_provider
+                .send(RealtimeClientMessage::AudioDelta(bytes))
+                .expect("audio");
+        }
+        expect_eq!(
+            next_event(&mut session.events)
+                .await
+                .expect("periodic usage"),
+            RealtimeProviderEvent::Usage(RealtimeUsage {
+                audio_seconds: 11,
+                audio_video_seconds: 4,
+                ..Default::default()
+            })
+        );
+        session
+            .to_provider
+            .send(RealtimeClientMessage::Finish)
+            .expect("finish");
+        expect_eq!(
+            next_event(&mut session.events).await.expect("final delta"),
+            RealtimeProviderEvent::Usage(RealtimeUsage {
+                audio_seconds: 1,
+                audio_video_seconds: 1,
+                ..Default::default()
+            })
+        );
+        expect_eq!(
+            next_event(&mut session.events).await.expect("complete"),
+            RealtimeProviderEvent::TurnComplete
         );
     }
 
