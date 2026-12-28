@@ -3,9 +3,9 @@ ARG DEBUG_BUILD=0
 
 # ========== base ==========
 
-FROM node:24.13.0-trixie-slim AS base
+FROM node:24-trixie-slim AS base
 
-RUN npm install -g pnpm
+RUN npm install -g pnpm@10.33.0
 
 # ========== development-dependencies-env ==========
 
@@ -39,28 +39,24 @@ ARG DEBUG_BUILD
 # image builds, and uncapped parallel rustc exhausted it (Delta-AI fork).
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
-# Git deps fetched via CLI git so credential rewrite (below) applies
+# Cargo uses Git for the private observability dependency. Read the optional
+# BuildKit secret only during the native build, never into a cached layer.
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-# Optional private git dependency credentials (Delta-AI fork): passed at build
-# time via `--secret id=git_token` (BuildKit tmpfs — never persisted in image
-# layers). Public builds pass no secret and this step is a no-op; see the
-# matching block in crates/gateway/Dockerfile.
-RUN --mount=type=secret,id=git_token,required=false \
-    if [ -f /run/secrets/git_token ]; then \
-      git config --global url."https://x-access-token:$(cat /run/secrets/git_token)@github.com/".insteadOf "https://github.com/"; \
-    fi
+RUN git config --global credential.https://github.com.helper \
+    '!f() { if [ "$1" = get ] && [ -s /run/secrets/git_token ]; then echo username=x-access-token; printf "password=%s\n" "$(cat /run/secrets/git_token)"; fi; }; f'
 
 # Install Node.js 24 (required by @napi-rs/cli v3)
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
     apt-get install -y nodejs && \
     rm -rf /var/lib/apt/lists/*
-RUN npm install -g pnpm
+RUN npm install -g pnpm@10.33.0
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml /build/
 COPY crates/ /build/crates/
 WORKDIR /build/crates/tensorzero-node
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+RUN --mount=type=secret,id=git_token,required=false \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/crates/target,sharing=locked \
     pnpm install --frozen-lockfile && if [ "$DEBUG_BUILD" = "1" ]; then pnpm run build:debug; else pnpm run build; fi
 
@@ -86,16 +82,20 @@ RUN pnpm --filter=tensorzero-ui run build
 
 # ========== ui ==========
 
-FROM base AS ui
+FROM debian:trixie-slim AS ui
+COPY --from=base /usr/local/bin/node /usr/local/bin/node
 
 RUN useradd -m -s /bin/sh ui
 
-RUN apt-get update && apt-get install -y wget && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends bash ca-certificates libstdc++6 wget \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Copy package.json files for workspace structure
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY package.json ./
 COPY ui/package.json ./ui/
 COPY crates/tensorzero-node/package.json ./crates/tensorzero-node/
 
@@ -111,7 +111,7 @@ COPY --from=build-env /app/crates/tensorzero-node/index.cjs /app/ui/build/index.
 COPY --from=build-env /app/crates/tensorzero-node/*.node /app/ui/build/
 
 # Copy entrypoint script
-# This script calls into the /app/ui directory using `pnpm --filter=tensorzero-ui run start`
+# The entrypoint runs react-router-serve directly from ui/node_modules.
 COPY ./ui/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
