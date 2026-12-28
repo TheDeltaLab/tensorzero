@@ -29,6 +29,8 @@ pub enum CompletionPrompt {
 pub struct OpenAICompatibleCompletionParams {
     pub model: String,
     pub prompt: CompletionPrompt,
+    #[serde(default)]
+    pub request_metadata: Value,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub stream: Option<bool>,
@@ -73,6 +75,7 @@ impl OpenAICompatibleCompletionParams {
                 content: Value::String(prompt),
             })],
             model: self.model,
+            request_metadata: self.request_metadata,
             frequency_penalty: self.frequency_penalty,
             max_tokens: self.max_tokens,
             presence_penalty: self.presence_penalty,

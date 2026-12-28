@@ -119,6 +119,9 @@ pub struct OpenAICompatibleStreamOptions {
 pub struct OpenAICompatibleParams {
     pub messages: Vec<OpenAICompatibleMessage>,
     pub model: String,
+    /// Opaque business/request context forwarded to settlement billing.
+    #[serde(default)]
+    pub request_metadata: Value,
     pub frequency_penalty: Option<f32>,
     pub max_tokens: Option<u32>,
     pub max_completion_tokens: Option<u32>,
@@ -514,6 +517,7 @@ impl Params {
         Ok(Params {
             function_name,
             model_name,
+            request_metadata: openai_compatible_params.request_metadata,
             episode_id: openai_compatible_params.tensorzero_episode_id,
             namespace: openai_compatible_params.tensorzero_namespace,
             input,
